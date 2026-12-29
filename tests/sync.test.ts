@@ -1,0 +1,316 @@
+import * as fs from "fs";
+import * as http from "http";
+import * as os from "os";
+import * as path from "path";
+import { execFileSync } from "child_process";
+import type { AddressInfo } from "net";
+import { ReservoirImpl } from "../src/reservoir";
+import { SyncClient, startSyncDaemon, type SyncClientSubscription } from "../src/sync-client";
+import { addSubscription } from "../src/sync-config";
+import { SyncServer } from "../src/sync-server";
+import { buildAutostartUnit } from "../src/sync-autostart";
+import { FetchMethod } from "../src/types";
+
+const SECRET = "test-secret";
+const BASE = "one\ntwo\nthree\n";
+
+let tmpDir: string;
+let port: number;
+let server: SyncServer;
+let hub: Side;
+let box: Side;
+let mac: Side;
+let clients: SyncClient[];
+
+class Side {
+  readonly dir: string;
+  constructor(name: string) {
+    this.dir = path.join(tmpDir, name);
+  }
+  async init(shared: boolean): Promise<this> {
+    fs.mkdirSync(this.dir);
+    const reservoir = new ReservoirImpl(this.dir).initialize();
+    await reservoir.channelController.addChannel({
+      name: "wiki",
+      fetchMethod: FetchMethod.None,
+      shared,
+      contentRoot: ".",
+    });
+    return this;
+  }
+  /** `ageSeconds` backdates the edit, as if it was made that long ago. */
+  write(file: string, content: string, ageSeconds = 0): void {
+    const target = path.join(this.dir, file);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, content);
+    const time = Date.now() / 1000 - ageSeconds;
+    fs.utimesSync(target, time, time);
+  }
+  read(file: string): string | null {
+    const target = path.join(this.dir, file);
+    return fs.existsSync(target) ? fs.readFileSync(target, "utf-8") : null;
+  }
+  remove(file: string): void {
+    fs.rmSync(path.join(this.dir, file));
+  }
+}
+
+async function connect(side: Side, overrides: Partial<SyncClientSubscription> = {}): Promise<SyncClient> {
+  const client = new SyncClient(side.dir, {
+    serverUrl: `http://127.0.0.1:${port}`,
+    serverChannelId: "wiki",
+    localChannelId: "wiki",
+    secret: SECRET,
+    syncDeletions: true,
+    ...overrides,
+  });
+  clients.push(client);
+  await client.start();
+  await client.triggerPublish();
+  return client;
+}
+
+async function freePort(): Promise<number> {
+  const probe = http.createServer();
+  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const { port: found } = probe.address() as AddressInfo;
+  await new Promise((resolve) => probe.close(resolve));
+  return found;
+}
+
+async function startServer(): Promise<void> {
+  server = new SyncServer(hub.dir);
+  await server.start({ port, secret: SECRET });
+}
+
+/** Put the same base file on every side, then disconnect both clients. */
+async function syncBaseThenDisconnect(): Promise<void> {
+  box.write("pages/a.md", BASE, 3600);
+  const boxClient = await connect(box);
+  const macClient = await connect(mac);
+  expect(mac.read("pages/a.md")).toBe(BASE);
+  await boxClient.stop();
+  await macClient.stop();
+}
+
+beforeEach(async () => {
+  vi.stubEnv("RES_LOG_LEVEL", "silent");
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "res-sync-test-"));
+  clients = [];
+  hub = await new Side("hub").init(true);
+  box = await new Side("box").init(false);
+  mac = await new Side("mac").init(false);
+  port = await freePort();
+  await startServer();
+});
+
+afterEach(async () => {
+  await Promise.all(clients.map((client) => client.stop()));
+  await server.stop();
+  vi.unstubAllEnvs();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+describe("live sync", () => {
+  it("carries edits, new files and deletions in both directions", async () => {
+    const boxClient = await connect(box);
+    const macClient = await connect(mac);
+
+    box.write("a.md", BASE);
+    await boxClient.triggerPublish();
+    await vi.waitFor(() => expect(mac.read("a.md")).toBe(BASE));
+
+    mac.write("a.md", `${BASE}mac\n`);
+    await macClient.triggerPublish();
+    await vi.waitFor(() => expect(box.read("a.md")).toBe(`${BASE}mac\n`));
+
+    box.remove("a.md");
+    await boxClient.triggerPublish();
+    await vi.waitFor(() => expect(mac.read("a.md")).toBeNull());
+    expect(hub.read("a.md")).toBeNull();
+  });
+
+  it("delivers updates larger than one network chunk", async () => {
+    const boxClient = await connect(box);
+    await connect(mac);
+    const large = "a long line of text é\n".repeat(50_000);
+    box.write("large.md", large);
+    await boxClient.triggerPublish();
+    await vi.waitFor(() => expect(mac.read("large.md") === large).toBe(true), 5000);
+  });
+});
+
+describe("edits made while disconnected", () => {
+  it("keeps and publishes a local edit when nobody else changed the file", async () => {
+    await syncBaseThenDisconnect();
+    box.write("pages/a.md", "edited offline\n");
+    await connect(box);
+    expect(box.read("pages/a.md")).toBe("edited offline\n");
+    expect(hub.read("pages/a.md")).toBe("edited offline\n");
+  });
+
+  it("takes the server's edit when the local file is unchanged", async () => {
+    await syncBaseThenDisconnect();
+    box.write("pages/a.md", "box edit\n");
+    await connect(box);
+    await connect(mac);
+    expect(mac.read("pages/a.md")).toBe("box edit\n");
+  });
+
+  it("picks up changes missed while the connection was down", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout"], shouldAdvanceTime: true, advanceTimeDelta: 200 });
+    try {
+      box.write("a.md", BASE, 3600);
+      const boxClient = await connect(box);
+      await connect(mac);
+      await boxClient.stop();
+      await server.stop();
+      hub.write("a.md", "changed while down\n");
+      await startServer();
+      await vi.waitFor(() => expect(mac.read("a.md")).toBe("changed while down\n"), 8000);
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 15_000);
+});
+
+describe("conflicts", () => {
+  it.each([
+    { newer: "box", boxAge: 10, macAge: 60 },
+    { newer: "mac", boxAge: 60, macAge: 10 },
+  ])("last writer wins when $newer edited last, whoever connects first", async ({ newer, boxAge, macAge }) => {
+    for (const first of ["box", "mac"]) {
+      const file = `${first}-first.md`;
+      box.write(file, BASE, 3600);
+      const setup = [await connect(box), await connect(mac)];
+      await Promise.all(setup.map((client) => client.stop()));
+
+      box.write(file, "box\n", boxAge);
+      mac.write(file, "mac\n", macAge);
+      const order = first === "box" ? [box, mac] : [mac, box];
+      const connected = [await connect(order[0]), await connect(order[1])];
+      await vi.waitFor(() => {
+        for (const side of [hub, box, mac]) expect(side.read(file)).toBe(`${newer}\n`);
+      });
+      await Promise.all(connected.map((client) => client.stop()));
+    }
+  });
+
+  it("server refuses an older edit published by a client that has not seen the newer one", async () => {
+    await syncBaseThenDisconnect();
+    box.write("pages/a.md", "newer\n", 10);
+    await connect(box);
+
+    const sidecar = JSON.parse(mac.read("pages/a.md.res-version.json")!);
+    const old = new Date(Date.now() - 60_000).toISOString();
+    const response = await fetch(`http://127.0.0.1:${port}/api/v1/channels/wiki/publish`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${SECRET}` },
+      body: JSON.stringify({
+        filename: "pages/a.md",
+        content: "older\n",
+        baseHash: sidecar.chain.at(-1).hash,
+        localVersionChain: [...sidecar.chain, { id: "x", parentIds: [], hash: "x", timestamp: old }],
+      }),
+    });
+    expect((await response.json()).content).toBe("newer\n");
+    expect(hub.read("pages/a.md")).toBe("newer\n");
+  });
+
+  it.each(["box", "mac"])("an edit beats a deletion when %s connects first", async (first) => {
+    await syncBaseThenDisconnect();
+    box.remove("pages/a.md");
+    mac.write("pages/a.md", "edited\n");
+    for (const side of first === "box" ? [box, mac] : [mac, box]) await connect(side);
+    await vi.waitFor(() => {
+      for (const side of [hub, box, mac]) expect(side.read("pages/a.md")).toBe("edited\n");
+    });
+  });
+});
+
+describe("deletions", () => {
+  it("applies a deletion made while the other client was offline", async () => {
+    await syncBaseThenDisconnect();
+    box.write("keep.md", "keep\n");
+    box.remove("pages/a.md");
+    await connect(box);
+    await connect(mac);
+    expect(mac.read("pages/a.md")).toBeNull();
+    expect(mac.read("keep.md")).toBe("keep\n");
+  });
+
+  it("restores deleted files when deletion sync is off", async () => {
+    await syncBaseThenDisconnect();
+    mac.remove("pages/a.md");
+    await connect(mac, { syncDeletions: false });
+    expect(mac.read("pages/a.md")).toBe(BASE);
+  });
+
+  it("does not wipe local files when the server channel is empty", async () => {
+    await syncBaseThenDisconnect();
+    hub.remove("pages/a.md");
+    hub.remove("pages/a.md.res-version.json");
+    await connect(mac);
+    expect(mac.read("pages/a.md")).toBe(BASE);
+  });
+});
+
+describe("server input", () => {
+  it.each(["../outside.md", "/tmp/outside.md", ".res/sync.json"])("rejects filename %s", async (filename) => {
+    const response = await fetch(`http://127.0.0.1:${port}/api/v1/channels/wiki/publish`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${SECRET}` },
+      body: JSON.stringify({ filename, content: "x", localVersionChain: [] }),
+    });
+    expect(response.status).toBe(400);
+  });
+});
+
+describe("sync daemon", () => {
+  it("uses the subscription's secret and survives a stale PID file naming itself", async () => {
+    hub.write("a.md", BASE);
+    addSubscription(mac.dir, {
+      serverUrl: `http://127.0.0.1:${port}`,
+      serverChannelId: "wiki",
+      localChannelId: "wiki",
+      secret: SECRET,
+    });
+    expect(fs.statSync(path.join(mac.dir, ".res/sync.json")).mode & 0o777).toBe(0o600);
+    fs.writeFileSync(path.join(mac.dir, ".res-sync.pid"), `${process.pid}\n`);
+
+    const daemon = startSyncDaemon(mac.dir);
+    await vi.waitFor(() => {
+      expect(mac.read("a.md")).toBe(BASE);
+      expect(mac.read(".res-sync-status.json")).not.toBeNull();
+    });
+    process.emit("SIGTERM");
+    await daemon;
+  });
+});
+
+describe("autostart units", () => {
+  const options = { homeDir: "/home/me", nodePath: "/usr/bin/node", cliPath: "/opt/res/cli.js" };
+
+  it("builds a systemd unit that restarts only on failure", () => {
+    const unit = buildAutostartUnit("/srv/my 100% wiki", { ...options, platform: "linux" });
+    expect(unit.filePath).toMatch(/^\/home\/me\/\.config\/systemd\/user\/res-sync-my-100-wiki-[0-9a-f]{8}\.service$/);
+    expect(unit.contents).toContain(
+      'ExecStart="/usr/bin/node" "/opt/res/cli.js" "--dir" "/srv/my 100%% wiki" "sync" "start"',
+    );
+    expect(unit.contents).toContain("Restart=on-failure");
+  });
+
+  it("builds a launchd agent that macOS accepts", () => {
+    const unit = buildAutostartUnit("/Users/me/R&D", { ...options, platform: "darwin" });
+    expect(unit.contents).toContain("<string>/Users/me/R&amp;D</string>");
+    if (process.platform === "darwin") {
+      const file = path.join(tmpDir, "unit.plist");
+      fs.writeFileSync(file, unit.contents);
+      execFileSync("plutil", ["-lint", file]);
+    }
+  });
+
+  it("rejects unsupported platforms", () => {
+    expect(() => buildAutostartUnit("/x", { ...options, platform: "win32" })).toThrow(/not supported/);
+  });
+});

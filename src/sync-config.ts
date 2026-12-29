@@ -9,6 +9,8 @@ export interface SyncSubscription {
   localChannelId: string;
   /** Optional shared secret sent as Authorization: Bearer <secret> header. */
   secret?: string;
+  /** When true, deletions propagate both ways (destructive — opt-in). */
+  syncDeletions?: boolean;
 }
 
 export interface SyncConfig {
@@ -36,7 +38,9 @@ export function readSyncConfig(reservoirDir: string): SyncConfig {
 export function writeSyncConfig(reservoirDir: string, config: SyncConfig): void {
   const configPath = path.join(reservoirDir, SYNC_CONFIG_FILE);
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
-  fs.writeFileSync(configPath, JSON.stringify(config, null, 2), "utf-8");
+  // May contain a shared secret, so keep it readable only by the owner.
+  fs.writeFileSync(configPath, JSON.stringify(config, null, 2), { encoding: "utf-8", mode: 0o600 });
+  fs.chmodSync(configPath, 0o600);
 }
 
 /**

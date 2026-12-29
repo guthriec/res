@@ -70,6 +70,15 @@ export class ChangeDetector {
     }
   }
 
+  /** Record a new version or tombstone for one .md file if it changed on disk. */
+  async scanFile(mdPath: string): Promise<void> {
+    if (fs.existsSync(mdPath)) {
+      await this.recordVersionIfChanged(mdPath);
+    } else {
+      await this.appendTombstone(mdPath);
+    }
+  }
+
   /**
    * Start watching the reservoir's content directories for changes.
    * The watcher triggers a full scan whenever a filesystem event occurs.
@@ -182,7 +191,7 @@ export class ChangeDetector {
 
     const sidecar = this.versionStore.read(mdPath);
 
-    if (!sidecar) {
+    if (!sidecar || sidecar.chain.length === 0) {
       await this.createInitialSidecar(mdPath, currentHash);
       return;
     }
@@ -190,7 +199,7 @@ export class ChangeDetector {
     const tip = sidecar.chain[sidecar.chain.length - 1];
     if (tip.hash === currentHash) return; // unchanged
 
-    this.appendVersion(sidecar, tip.id, currentHash);
+    this.appendVersion(sidecar, tip, currentHash, this.editTime(mdPath));
     await this.versionStore.write(mdPath, sidecar);
     this.logger.debug(`[change-detector] recorded new version for ${mdPath}`);
   }
@@ -200,12 +209,12 @@ export class ChangeDetector {
    */
   private async appendTombstone(mdPath: string): Promise<void> {
     const sidecar = this.versionStore.read(mdPath);
-    if (!sidecar) return;
+    if (!sidecar || sidecar.chain.length === 0) return;
 
     const tip = sidecar.chain[sidecar.chain.length - 1];
     if (tip.hash === null) return; // already tombstoned
 
-    this.appendVersion(sidecar, tip.id, null);
+    this.appendVersion(sidecar, tip, null, Date.now());
     await this.versionStore.write(mdPath, sidecar);
     this.logger.debug(`[change-detector] tombstoned ${mdPath}`);
   }
@@ -217,29 +226,37 @@ export class ChangeDetector {
       contentId = await this.idAllocator.assignIdToFile(relPath);
     }
 
-    const now = new Date().toISOString();
+    const timestamp = new Date(this.editTime(mdPath)).toISOString();
     const sidecar: VersionSidecar = {
       contentId,
-      chain: [{ id: "v1", parentIds: [], hash, timestamp: now }],
+      chain: [{ id: "v1", parentIds: [], hash, timestamp }],
     };
 
     await this.versionStore.write(mdPath, sidecar);
     this.logger.debug(`[change-detector] created initial sidecar for ${mdPath}`);
   }
 
+  /**
+   * When the file was last edited. Sync resolves conflicts by edit time, which
+   * can be long before the scan that notices the edit.
+   */
+  private editTime(mdPath: string): number {
+    return Math.min(fs.statSync(mdPath).mtimeMs, Date.now());
+  }
+
   private appendVersion(
     sidecar: VersionSidecar,
-    parentId: string,
+    parent: ContentVersion,
     hash: string | null,
+    editedAt: number,
   ): void {
-    const now = new Date().toISOString();
-    const nextId = `v${sidecar.chain.length + 1}`;
-
+    // An edit always comes after the version it replaces, whatever the file's mtime says.
+    const parentTime = Date.parse(parent.timestamp) || 0;
     sidecar.chain.push({
-      id: nextId,
-      parentIds: [parentId],
+      id: `v${sidecar.chain.length + 1}`,
+      parentIds: [parent.id],
       hash,
-      timestamp: now,
+      timestamp: new Date(Math.max(editedAt, parentTime + 1)).toISOString(),
     });
   }
 }

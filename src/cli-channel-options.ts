@@ -8,6 +8,7 @@ export interface ChannelAddCliOptions {
   refreshInterval?: string;
   idField?: string;
   duplicateStrategy?: string;
+  contentRoot?: string;
 }
 
 export interface ChannelEditCliOptions {
@@ -37,6 +38,7 @@ export function buildChannelAddConfig(name: string, opts: ChannelAddCliOptions):
     refreshInterval: opts.refreshInterval !== undefined ? parseInt(opts.refreshInterval, 10) : undefined,
     idField: opts.idField,
     duplicateStrategy: parseDuplicateStrategy(opts.duplicateStrategy),
+    contentRoot: opts.contentRoot,
   };
 }
 

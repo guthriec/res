@@ -195,6 +195,10 @@ channelCmd
     "optional field name in fetched item content frontmatter used for deduplication",
   )
   .option("--duplicate-strategy <strategy>", "duplicate handling: overwrite | keep-both")
+  .option(
+    "--content-root <path>",
+    "content directory relative to the reservoir (default: the channel ID; '.' for the reservoir itself)",
+  )
   .action(async (name: string, opts: ChannelAddCliOptions) => {
     const reservoir = loadReservoir(getGlobalDir());
     const channel = await reservoir.channelController.addChannel(buildChannelAddConfig(name, opts));
@@ -572,8 +576,15 @@ syncCmd
   .requiredOption("--server-channel <id>", "channel ID on the server")
   .requiredOption("--local-channel <id>", "local channel ID to sync into")
   .option("--secret <token>", "shared secret for Authorization: Bearer <token>")
+  .option("--sync-deletions", "propagate file deletions in both directions")
   .action(
-    async (opts: { serverUrl: string; serverChannel: string; localChannel: string; secret?: string }) => {
+    async (opts: {
+      serverUrl: string;
+      serverChannel: string;
+      localChannel: string;
+      secret?: string;
+      syncDeletions?: boolean;
+    }) => {
       const reservoir = loadReservoir(getGlobalDir());
       const { addSubscription } = await import("./sync-config");
       addSubscription(reservoir.directory, {
@@ -581,6 +592,7 @@ syncCmd
         serverChannelId: opts.serverChannel,
         localChannelId: opts.localChannel,
         secret: opts.secret,
+        syncDeletions: opts.syncDeletions,
       });
       console.log("Subscription added");
     },
@@ -588,7 +600,7 @@ syncCmd
 
 syncCmd
   .command("start")
-  .description("Start the sync daemon in the background")
+  .description("Run sync in the foreground until stopped (see 'sync install' to run it automatically)")
   .action(async () => {
     const reservoir = loadReservoir(getGlobalDir());
     const { startSyncDaemon } = await import("./sync-client");
@@ -617,6 +629,34 @@ syncCmd
       return;
     }
     console.log(`Sync daemon is running (pid ${status.pid})`);
+  });
+
+syncCmd
+  .command("install")
+  .description("Start sync now and at every login, using launchd (macOS) or systemd (Linux)")
+  .option("--print", "print the service definition without installing it")
+  .action(async (opts: { print?: boolean }) => {
+    const reservoir = loadReservoir(getGlobalDir());
+    const { buildAutostartUnit, installAutostart } = await import("./sync-autostart");
+    if (opts.print) {
+      const unit = buildAutostartUnit(reservoir.directory);
+      console.log(`# ${unit.filePath}\n${unit.contents}`);
+      return;
+    }
+    const unit = installAutostart(reservoir.directory);
+    console.log(`Installed ${unit.filePath}`);
+    if (process.platform === "linux") {
+      console.log("To start at boot without logging in, run once: loginctl enable-linger");
+    }
+  });
+
+syncCmd
+  .command("uninstall")
+  .description("Stop sync and remove it from automatic startup")
+  .action(async () => {
+    const reservoir = loadReservoir(getGlobalDir());
+    const { uninstallAutostart } = await import("./sync-autostart");
+    console.log(uninstallAutostart(reservoir.directory) ? "Uninstalled" : "Not installed");
   });
 
 // ─── clean ───────────────────────────────────────────────────────────────────
