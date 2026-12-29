@@ -277,9 +277,9 @@ export class SyncServer {
    * Accept a client's edit or deletion.
    *
    * A change made on top of the server's current content is accepted. Otherwise
-   * both sides changed: the last writer wins by edit time, except that an edit
-   * always beats a deletion. When the server's copy wins, the response carries
-   * it so that the client can replace its own.
+   * both sides changed, and the response carries the server's copy so that the
+   * client, which has the last synced text, can merge and publish again. Older
+   * clients can't merge, so for them the last writer wins by edit time.
    */
   private async handlePublish(
     channelId: string,
@@ -344,8 +344,13 @@ export class SyncServer {
     }
 
     const clientTip = tipOf(clientChain);
-    if (currentHash !== null && !basedOnCurrent && !isNewer(clientTip, tipOf(serverChain))) {
-      this.logger.info(`[sync-server] conflict on ${filename}: server edit is newer, keeping it`);
+    const clientMerges = publishReq.baseHash !== undefined;
+    if (
+      currentHash !== null &&
+      !basedOnCurrent &&
+      (clientMerges || !isNewer(clientTip, tipOf(serverChain)))
+    ) {
+      this.logger.info(`[sync-server] conflict on ${filename}: returning the server's copy`);
       respond(true, fs.readFileSync(mdPath, "utf-8"), serverChain);
       return;
     }

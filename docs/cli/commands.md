@@ -206,10 +206,11 @@ Starts sync now and at every login, and restarts it if it crashes. Uses a launch
 ### Conflicts
 
 - Only one side changed: that side's copy is used, including edits made while sync was stopped or offline
-- Both sides changed the same file: the last writer wins, by edit time, for the whole file. The other edit is discarded
+- Both sides changed the same file: edits are merged line by line against the last synced text, kept in `.res/sync-base/`. Where both changed the same or adjacent lines, including two additions at the same spot, the last writer wins by edit time and the other version of those lines is discarded
+- No last synced text to compare with, such as two different files with the same name on first sync: the newer file is kept whole
 - One side edited a file the other deleted: the edit is kept
 
-Edit times come from each machine's clock, so keep clocks in sync. The server must also run this version for conflicts to be resolved this way; older servers accept whichever edit reaches them last.
+Edit times come from each machine's clock, so keep clocks in sync. The server must also run this version for conflicts to be resolved this way; older servers let a client that has not seen the latest version overwrite it.
 
 ## Retention commands
 

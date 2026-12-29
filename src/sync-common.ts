@@ -13,8 +13,7 @@ export function tipOf(chain: ContentVersion[] | undefined): ContentVersion | und
 
 /**
  * Last-writer-wins comparison: true when `candidate` was edited after `current`.
- * Ties go to `current`. Client and server must both pass the server's version as
- * `current` so that they always agree on the winner.
+ * Ties go to `current`.
  */
 export function isNewer(
   candidate: ContentVersion | undefined,

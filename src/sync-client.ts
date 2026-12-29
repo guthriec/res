@@ -4,9 +4,10 @@ import { ChannelControllerImpl } from "./channel-controller";
 import { ChangeDetector } from "./change-detector";
 import { ContentIdAllocator } from "./content-id-allocator";
 import { VersionStore, type VersionSidecar, type ContentVersion } from "./version-store";
+import { UnsafeAutoMerge, type MergeStrategy } from "./merge-strategy";
 import { Logger } from "./logger";
 import { RelativePathHelper } from "./relative-path-helper";
-import { SerialQueue, hashContent, isNewer, resolveSyncPath, tipOf } from "./sync-common";
+import { SerialQueue, hashContent, resolveSyncPath, tipOf } from "./sync-common";
 import type {
   PublishRequest,
   PublishResponse,
@@ -22,6 +23,10 @@ const MAX_RECONNECT_DELAY_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 60_000;
 /** The server sends a heartbeat every 30s; treat a longer silence as a dead connection. */
 const SSE_SILENCE_TIMEOUT_MS = 90_000;
+/** Last synced text of each file, named by content ID. Needed to merge line by line. */
+const SYNC_BASE_DIR = ".res/sync-base";
+/** How often to merge and resend a file in one cycle if others keep changing it. */
+const MAX_PUBLISH_ATTEMPTS = 3;
 
 export type SyncClientStatus =
   | { state: "starting" }
@@ -50,7 +55,8 @@ export interface SyncClientSubscription {
  *
  * - only the server changed → take the server's copy
  * - only the local file changed → keep it and publish it
- * - both changed → last writer wins, by edit time, on the whole file
+ * - both changed → merge line by line against the last synced text, and publish
+ *   the result; where the same lines changed, the last writer wins by edit time
  * - one side deleted while the other edited → the edit wins
  */
 export class SyncClient {
@@ -60,6 +66,7 @@ export class SyncClient {
   private readonly idAllocator: ContentIdAllocator;
   private readonly versionStore: VersionStore;
   private readonly changeDetector: ChangeDetector;
+  private readonly mergeStrategy: MergeStrategy = new UnsafeAutoMerge();
   private readonly logger: Logger;
   private readonly relativePathHelper: RelativePathHelper;
   /** Pulls, server events and publishes all touch the same files, so run them one at a time. */
@@ -332,20 +339,16 @@ export class SyncClient {
     }
     fs.rmSync(mdPath, { force: true });
     fs.rmSync(VersionStore.sidecarPath(mdPath), { force: true });
+    fs.rmSync(this.basePath(sidecar.contentId), { force: true });
     this.logger.info(`[sync] deleted ${filename}`);
   }
 
   /**
-   * Bring a local file in line with the server's copy, unless there is a local
-   * edit that should be published instead.
-   *
-   * @param rejectedVersionId a local version the server has already compared
-   *   with its own and turned down.
+   * Bring a local file in line with the server's copy, keeping any local edit.
+   * If both changed, the file ends up with the merged text, recorded as a local
+   * edit on top of the server's version so that it gets published.
    */
-  private async applyServerContent(
-    item: SyncContentItem,
-    rejectedVersionId?: string,
-  ): Promise<void> {
+  private async applyServerContent(item: SyncContentItem): Promise<void> {
     const mdPath = resolveSyncPath(this.contentRoot(), item.filename);
     await this.changeDetector.scanFile(mdPath);
 
@@ -358,37 +361,81 @@ export class SyncClient {
       const synced = this.syncedVersion(sidecar);
       const locallyChanged = synced?.id !== localTip.id;
 
-      if (localTip.hash === serverHash) {
-        if (locallyChanged) await this.markSynced(mdPath, sidecar, item.versionChain, serverHash);
+      // A delayed event can describe a version we have already moved past.
+      const syncedIndex = synced ? sidecar.chain.indexOf(synced) : -1;
+      const itemIndex = item.versionChain.length - 1;
+      const seen = itemIndex < syncedIndex ? sidecar.chain[itemIndex] : undefined;
+      if (seen && serverTip && seen.hash === serverTip.hash && seen.timestamp === serverTip.timestamp) {
         return;
       }
 
-      if (!locallyChanged) {
-        // A delayed event can describe a version we have already moved past.
-        const index = item.versionChain.length - 1;
-        const seen = index < sidecar.chain.length - 1 ? sidecar.chain[index] : undefined;
-        if (seen && serverTip && seen.hash === serverTip.hash && seen.timestamp === serverTip.timestamp) {
-          return;
+      if (localTip.hash === serverHash) {
+        if (locallyChanged || this.readBase(sidecar) === null) {
+          await this.markSynced(mdPath, sidecar, item.versionChain, serverHash, item.content);
         }
-      } else if (localTip.id !== rejectedVersionId) {
-        const deletedLocally = localTip.hash === null;
-        if (!deletedLocally || this.subscription.syncDeletions) {
-          if (synced?.hash === serverHash) return; // only we changed it; publish will send it
-          if (!deletedLocally && isNewer(localTip, serverTip)) {
-            this.logger.info(`[sync] conflict on ${item.filename}: local edit is newer, keeping it`);
-            return;
-          }
-        }
+        return;
       }
+
       if (locallyChanged && localTip.hash !== null) {
-        this.logger.info(`[sync] conflict on ${item.filename}: server edit is newer, replacing local copy`);
+        if (synced?.hash === serverHash) return; // only we changed it; publish will send it
+        await this.mergeServerContent(mdPath, item, sidecar, localTip);
+        return;
+      }
+      if (locallyChanged && this.subscription.syncDeletions && synced?.hash === serverHash) {
+        return; // we deleted it and the server has not changed; publish will send the deletion
       }
     }
 
     fs.mkdirSync(path.dirname(mdPath), { recursive: true });
     fs.writeFileSync(mdPath, item.content);
-    await this.markSynced(mdPath, sidecar, item.versionChain, serverHash);
+    await this.markSynced(mdPath, sidecar, item.versionChain, serverHash, item.content);
     this.logger.info(`[sync] updated ${item.filename}`);
+  }
+
+  /** Combine a local edit with a different edit from the server. */
+  private async mergeServerContent(
+    mdPath: string,
+    item: SyncContentItem,
+    sidecar: VersionSidecar,
+    localTip: ContentVersion,
+  ): Promise<void> {
+    const localContent = fs.readFileSync(mdPath, "utf-8");
+    const serverHash = hashContent(item.content);
+    const serverTip = tipOf(item.versionChain) ?? {
+      id: "v0",
+      parentIds: [],
+      hash: serverHash,
+      timestamp: new Date(0).toISOString(),
+    };
+    const base = this.readBase(sidecar);
+    // Without the last synced text, this keeps the newer file whole.
+    const merged = this.mergeStrategy.merge({
+      ancestor: this.syncedVersion(sidecar) ?? null,
+      ours: serverTip,
+      theirs: localTip,
+      ancestorContent: base,
+      oursContent: item.content,
+      theirsContent: localContent,
+    });
+
+    if (merged !== localContent) fs.writeFileSync(mdPath, merged);
+    const mergedHash = hashContent(merged);
+    const mergedTime = Math.max(Date.parse(localTip.timestamp), Date.parse(serverTip.timestamp) + 1);
+    await this.markSynced(
+      mdPath,
+      sidecar,
+      item.versionChain,
+      serverHash,
+      item.content,
+      mergedHash === serverHash
+        ? undefined
+        : { hash: mergedHash, timestamp: new Date(mergedTime).toISOString() },
+    );
+    this.logger.info(
+      base === null
+        ? `[sync] conflict on ${item.filename}: no common version to merge from, kept the newer file`
+        : `[sync] merged local and server edits to ${item.filename}`,
+    );
   }
 
   /**
@@ -407,12 +454,33 @@ export class SyncClient {
     return sidecar.chain.find((v) => v.id === sidecar.lastPublishedVersionId);
   }
 
-  /** Adopt the server's history for a file whose agreed content has the given hash. */
+  private basePath(contentId: string): string {
+    return path.join(this.reservoirDir, SYNC_BASE_DIR, contentId);
+  }
+
+  /** The last synced text, or null if it is missing or not what was last synced. */
+  private readBase(sidecar: VersionSidecar): string | null {
+    const synced = this.syncedVersion(sidecar);
+    try {
+      const base = fs.readFileSync(this.basePath(sidecar.contentId), "utf-8");
+      return synced && hashContent(base) === synced.hash ? base : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Adopt the server's history for a file whose agreed content has the given
+   * hash and text (both null for an agreed deletion). `localEdit` records an
+   * unpublished local version on top.
+   */
   private async markSynced(
     mdPath: string,
     sidecar: VersionSidecar | null,
     serverChain: ContentVersion[],
     hash: string | null,
+    content: string | null,
+    localEdit?: { hash: string; timestamp: string },
   ): Promise<void> {
     const chain = [...serverChain];
     const tip = tipOf(chain);
@@ -424,12 +492,24 @@ export class SyncClient {
         timestamp: tip?.timestamp ?? new Date().toISOString(),
       });
     }
+    const synced = chain[chain.length - 1];
+    if (localEdit) {
+      chain.push({ id: `v${chain.length + 1}`, parentIds: [synced.id], ...localEdit });
+    }
 
     const relPath = this.relativePathHelper.toRelativePath(mdPath);
     const contentId =
       sidecar?.contentId ??
       this.idAllocator.findIdByFile(relPath) ??
       (await this.idAllocator.assignIdToFile(relPath));
+
+    const basePath = this.basePath(contentId);
+    if (content === null) {
+      fs.rmSync(basePath, { force: true });
+    } else {
+      fs.mkdirSync(path.dirname(basePath), { recursive: true });
+      fs.writeFileSync(basePath, content);
+    }
 
     await this.versionStore.write(mdPath, {
       contentId,
@@ -438,7 +518,7 @@ export class SyncClient {
         serverUrl: this.subscription.serverUrl,
         serverChannelId: this.subscription.serverChannelId,
       },
-      lastPublishedVersionId: chain[chain.length - 1].id,
+      lastPublishedVersionId: synced.id,
     });
   }
 
@@ -452,7 +532,7 @@ export class SyncClient {
         await this.changeDetector.scanAll();
         for (const mdPath of this.listTrackedFiles()) {
           if (this.stopRequested) return;
-          await this.publishFile(mdPath);
+          for (let i = 0; i < MAX_PUBLISH_ATTEMPTS && (await this.publishFile(mdPath)); i++);
         }
       } catch (err) {
         if (this.stopRequested) return;
@@ -487,24 +567,28 @@ export class SyncClient {
     return results;
   }
 
-  private async publishFile(mdPath: string): Promise<void> {
+  /**
+   * Publish one file if it has unsynced changes. Returns true when the server
+   * had a newer copy that was merged in, so the result still needs publishing.
+   */
+  private async publishFile(mdPath: string): Promise<boolean> {
     const sidecar = this.versionStore.read(mdPath);
     const tip = tipOf(sidecar?.chain);
-    if (!sidecar || !tip) return;
+    if (!sidecar || !tip) return false;
     const synced = this.syncedVersion(sidecar);
-    if (synced?.id === tip.id) return;
+    if (synced?.id === tip.id) return false;
 
     const deleted = tip.hash === null;
-    if (deleted && (!this.subscription.syncDeletions || !synced)) return;
+    if (deleted && (!this.subscription.syncDeletions || !synced)) return false;
 
     let content = "";
     if (!deleted) {
       try {
         content = fs.readFileSync(mdPath, "utf-8");
       } catch {
-        return; // removed since the scan; the next cycle handles it
+        return false; // removed since the scan; the next cycle handles it
       }
-      if (VersionStore.hashFile(mdPath) !== tip.hash) return; // still being edited
+      if (VersionStore.hashFile(mdPath) !== tip.hash) return false; // still being edited
     }
 
     const filename = path.relative(this.contentRoot(), mdPath);
@@ -533,20 +617,23 @@ export class SyncClient {
       }
       return (await response.json()) as PublishResponse;
     });
-    if (!result) return;
+    if (!result) return false;
 
     if (deleted && result.serverVersionChain.length === 0) {
-      await this.markSynced(mdPath, sidecar, sidecar.chain, null);
+      await this.markSynced(mdPath, sidecar, sidecar.chain, null, null);
       this.logger.info(`[sync] published deletion of ${filename}`);
     } else if (!deleted && result.content === content) {
-      await this.markSynced(mdPath, sidecar, result.serverVersionChain, tip.hash);
+      await this.markSynced(mdPath, sidecar, result.serverVersionChain, tip.hash, content);
       this.logger.info(`[sync] published ${filename}`);
     } else {
-      await this.applyServerContent(
-        { filename, content: result.content, versionChain: result.serverVersionChain },
-        tip.id,
-      );
+      await this.applyServerContent({
+        filename,
+        content: result.content,
+        versionChain: result.serverVersionChain,
+      });
+      return true;
     }
+    return false;
   }
 
   // ─── Utility ──────────────────────────────────────────────────────────────

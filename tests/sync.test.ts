@@ -196,25 +196,107 @@ describe("conflicts", () => {
     }
   });
 
-  it("server refuses an older edit published by a client that has not seen the newer one", async () => {
+  const LINES = "l1\nl2\nl3\nl4\nl5\nl6\nl7\n";
+
+  /** Sync LINES everywhere, disconnect, make both edits, then reconnect in the given order. */
+  async function editBothSides(first: string, boxText: string, macText: string): Promise<void> {
+    box.write("a.md", LINES, 3600);
+    const setup = [await connect(box), await connect(mac)];
+    await Promise.all(setup.map((client) => client.stop()));
+    box.write("a.md", boxText, 60);
+    mac.write("a.md", macText, 10);
+    for (const side of first === "box" ? [box, mac] : [mac, box]) await connect(side);
+  }
+
+  it.each(["box", "mac"])("keeps edits to different lines when %s connects first", async (first) => {
+    await editBothSides(first, LINES.replace("l2", "BOX"), LINES.replace("l6\n", "l6\nMAC\n"));
+    const merged = "l1\nBOX\nl3\nl4\nl5\nl6\nMAC\nl7\n";
+    await vi.waitFor(() => {
+      for (const side of [hub, box, mac]) expect(side.read("a.md")).toBe(merged);
+    });
+  });
+
+  it.each(["box", "mac"])("newer edit wins only on overlapping lines when %s connects first", async (first) => {
+    await editBothSides(
+      first,
+      LINES.replace("l2", "BOX").replace("l6", "box6"),
+      LINES.replace("l6", "mac6"),
+    );
+    await vi.waitFor(() => {
+      for (const side of [hub, box, mac]) expect(side.read("a.md")).toBe("l1\nBOX\nl3\nl4\nl5\nmac6\nl7\n");
+    });
+  });
+
+  it("merges simultaneous edits from connected clients, repeatedly", async () => {
+    box.write("a.md", LINES, 3600);
+    const boxClient = await connect(box);
+    const macClient = await connect(mac);
+    let expected = LINES;
+    for (let round = 0; round < 5; round++) {
+      const current = expected;
+      box.write("a.md", current.replace(/^l1.*/, `l1 box${round}`));
+      mac.write("a.md", current.replace(/l7.*/, `l7 mac${round}`));
+      expected = current.replace(/^l1.*/, `l1 box${round}`).replace(/l7.*/, `l7 mac${round}`);
+      await Promise.all([boxClient.triggerPublish(), macClient.triggerPublish()]);
+      await vi.waitFor(() => {
+        for (const side of [hub, box, mac]) expect(side.read("a.md")).toBe(expected);
+      });
+    }
+  });
+
+  it.each([
+    ["a new local edit", LINES.replace("l2", "published").replace("l6", "unpublished")],
+    ["a local revert to that version", LINES],
+  ])("ignores a delayed event about an old version when there is %s", async (_name, latest) => {
+    box.write("a.md", LINES, 3600);
+    const client = await connect(box);
+    const chain = () => JSON.parse(hub.read("a.md.res-version.json")!).chain;
+    const staleChain = chain();
+    box.write("a.md", LINES.replace("l2", "published"));
+    await client.triggerPublish();
+    box.write("a.md", latest);
+
+    // Replay the event for the first version to the connected client.
+    const push = (server as unknown as { pushSseEvent(id: string, event: unknown): void }).pushSseEvent;
+    push.call(server, "wiki", {
+      type: "content-updated",
+      data: { channelId: "wiki", filename: "a.md", content: LINES, versionChain: staleChain },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(box.read("a.md")).toBe(latest);
+    await client.triggerPublish();
+    expect(hub.read("a.md")).toBe(latest);
+  });
+
+  it("keeps the newer file whole when there is no common version", async () => {
+    box.write("a.md", "same\nbox\n", 60);
+    mac.write("a.md", "same\nmac\n", 10);
+    await connect(box);
+    await connect(mac);
+    await vi.waitFor(() => {
+      for (const side of [hub, box, mac]) expect(side.read("a.md")).toBe("same\nmac\n");
+    });
+  });
+
+  it("server returns its copy instead of accepting an edit to an outdated version", async () => {
     await syncBaseThenDisconnect();
-    box.write("pages/a.md", "newer\n", 10);
+    box.write("pages/a.md", "current\n", 10);
     await connect(box);
 
     const sidecar = JSON.parse(mac.read("pages/a.md.res-version.json")!);
-    const old = new Date(Date.now() - 60_000).toISOString();
+    const timestamp = new Date().toISOString();
     const response = await fetch(`http://127.0.0.1:${port}/api/v1/channels/wiki/publish`, {
       method: "POST",
       headers: { Authorization: `Bearer ${SECRET}` },
       body: JSON.stringify({
         filename: "pages/a.md",
-        content: "older\n",
+        content: "outdated\n",
         baseHash: sidecar.chain.at(-1).hash,
-        localVersionChain: [...sidecar.chain, { id: "x", parentIds: [], hash: "x", timestamp: old }],
+        localVersionChain: [...sidecar.chain, { id: "x", parentIds: [], hash: "x", timestamp }],
       }),
     });
-    expect((await response.json()).content).toBe("newer\n");
-    expect(hub.read("pages/a.md")).toBe("newer\n");
+    expect((await response.json()).content).toBe("current\n");
+    expect(hub.read("pages/a.md")).toBe("current\n");
   });
 
   it.each(["box", "mac"])("an edit beats a deletion when %s connects first", async (first) => {

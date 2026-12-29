@@ -9,7 +9,8 @@ export interface PublishRequest {
   /**
    * Hash of the last content the client and server agreed on, or null if they
    * never have. Lets the server tell a follow-up edit from a conflicting one.
-   * Older clients omit it.
+   * Clients that send it must merge and republish when the response's content
+   * differs from theirs. Older clients omit it.
    */
   baseHash?: string | null;
   /** When true, the file was deleted locally and should be removed on the server. */
@@ -20,7 +21,7 @@ export interface PublishResponse {
   filename: string;
   /** False when both sides already had the same content. */
   merged: boolean;
-  /** Server's current content. Differs from the request when the server's edit was newer. */
+  /** Server's current content. Differs from the request on a conflict. */
   content: string;
   /** Server's current version chain. */
   serverVersionChain: ContentVersion[];

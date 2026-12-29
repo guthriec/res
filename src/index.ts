@@ -48,6 +48,8 @@ export type { DirectoryWatcherOptions } from "./file-watcher";
 export { VersionStore } from "./version-store";
 export type { ContentVersion, VersionSidecar } from "./version-store";
 export { ChangeDetector } from "./change-detector";
+export { UnsafeAutoMerge } from "./merge-strategy";
+export type { MergeParams, MergeStrategy, Diff3Region } from "./merge-strategy";
 export { SyncServer } from "./sync-server";
 export type { SyncServerConfig } from "./sync-server";
 export { SyncClient, startSyncDaemon, stopSyncDaemon, getSyncDaemonStatus } from "./sync-client";
