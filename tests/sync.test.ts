@@ -227,6 +227,13 @@ describe("conflicts", () => {
     });
   });
 
+  it.each(["box", "mac"])("keeps both additions to the end of a file when %s connects first", async (first) => {
+    await editBothSides(first, `${LINES}box`, `${LINES}mac`);
+    await vi.waitFor(() => {
+      for (const side of [hub, box, mac]) expect(side.read("a.md")).toBe(`${LINES}box\nmac`);
+    });
+  });
+
   it("merges simultaneous edits from connected clients, repeatedly", async () => {
     box.write("a.md", LINES, 3600);
     const boxClient = await connect(box);
