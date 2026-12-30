@@ -112,17 +112,37 @@ describe("UnsafeAutoMerge", () => {
     expect(result).toBe("line1\nUS\nline3\n");
   });
 
-  it("handles trailing-newline addition conflict with LWW", () => {
-    // Ancestor has no trailing line, ours and theirs each add different content.
-    // With equal timestamps, ours wins.
+  it.each([
+    ["with a final newline", "milk\n", "milk\neggs\n", "milk\nbread\n", "milk\neggs\nbread\n"],
+    ["without a final newline", "milk", "milk\neggs", "milk\nbread", "milk\neggs\nbread"],
+    ["typed on the empty last line", "milk\n", "milk\neggs", "milk\nbread", "milk\neggs\nbread"],
+    ["when only the older one ends in a newline", "milk", "milk\neggs\n", "milk\nbread", "milk\neggs\nbread"],
+    ["when only the newer one ends in a newline", "milk", "milk\neggs", "milk\nbread\n", "milk\neggs\nbread\n"],
+    ["in an empty file", "", "eggs", "bread", "eggs\nbread"],
+    ["in the middle", "a\nz\n", "a\neggs\nz\n", "a\nbread\nz\n", "a\neggs\nbread\nz\n"],
+    ["as paragraphs in the middle", "a\n\nz", "a\n\neggs\n\nz", "a\n\nbread\n\nz", "a\n\neggs\nbread\n\nz"],
+    ["with a shared first line", "a", "a\n\n## New\neggs", "a\n\n## New\nbread", "a\n\n## New\neggs\nbread"],
+    ["once when they are the same", "milk\n", "milk\neggs\n", "milk\neggs\n", "milk\neggs\n"],
+    ["when the newer one is only a blank line", "milk", "milk\neggs", "milk\n", "milk\neggs"],
+  ])("keeps both additions, older first: %s", (_name, ancestorContent, older, newer, expected) => {
+    const early = version("v2", T_EARLY);
+    const late = version("v2r", T_LATE);
+    const olderIsOurs = makeParams({ ancestorContent, ours: early, theirs: late, oursContent: older, theirsContent: newer });
+    const olderIsTheirs = makeParams({ ancestorContent, ours: late, theirs: early, oursContent: newer, theirsContent: older });
+    expect(strategy.merge(olderIsOurs)).toBe(expected);
+    expect(strategy.merge(olderIsTheirs)).toBe(expected);
+  });
+
+  it("does not bring back a line both sides rewrote", () => {
     const result = strategy.merge(
       makeParams({
-        ancestorContent: "a\nb\n",
-        oursContent: "a\nb\nc\n",
-        theirsContent: "a\nb\nd\n",
+        ours: version("v2", T_LATE),
+        ancestorContent: "milk",
+        oursContent: "oat milk\neggs",
+        theirsContent: "soy milk\nbread",
       }),
     );
-    expect(result).toBe("a\nb\nc\n");
+    expect(result).toBe("oat milk\neggs");
   });
 
   it("accepts a single-side change on a single-line file", () => {

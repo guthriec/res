@@ -37,17 +37,41 @@ export interface MergeStrategy {
 }
 
 /**
- * Split text into lines, keeping newline characters attached to each line.
+ * Split text into lines without their newlines, so that a last line matches
+ * whether or not a newline follows it. Rejoin with "\n".
  */
 function splitLines(text: string): string[] {
-  return text.split(/(?<=\n)/);
+  return text === "" ? [] : text.split("\n");
+}
+
+const isBlank = (lines: string[]): boolean => lines.every((line) => line.trim() === "");
+
+/**
+ * Combine lines that both sides added at the same spot. Lines that both
+ * additions start or end with are kept once.
+ */
+function joinAdditions(first: string[], second: string[], atEndOfFile: boolean): string[] {
+  if (isBlank(first)) return second;
+  if (isBlank(second)) return first;
+
+  const shorter = Math.min(first.length, second.length);
+  let start = 0;
+  while (start < shorter && first[start] === second[start]) start++;
+  let end = 0;
+  while (end < shorter - start && first[first.length - 1 - end] === second[second.length - 1 - end]) end++;
+
+  const firstOnly = first.slice(start, first.length - end);
+  // At the end of a file, a last empty string is the final newline, not a blank line.
+  if (atEndOfFile && end === 0 && firstOnly[firstOnly.length - 1] === "") firstOnly.pop();
+  return [...first.slice(0, start), ...firstOnly, ...second.slice(start)];
 }
 
 /**
  * An "unsafe" auto-merge strategy that uses three-way merge via `node-diff3`.
  *
  * - Non-conflicting hunks apply cleanly from both sides.
- * - Conflicting hunks resolve by last-writer-wins (LWW) on timestamps.
+ * - Text both sides added at the same spot is kept from both, earlier edit first.
+ * - Other conflicting hunks resolve by last-writer-wins (LWW) on timestamps.
  * - No conflict markers are ever emitted.
  * - When no common ancestor exists, falls back to LWW on the full content.
  *
@@ -70,17 +94,22 @@ export class UnsafeAutoMerge implements MergeStrategy {
     // diff3Merge(a, o, b) — a=ours, o=ancestor, b=theirs
     const regions: Diff3Region[] = diff3Merge(oursLines, ancestorLines, theirsLines) as Diff3Region[];
 
+    const oursIsNewer = ours.timestamp >= theirs.timestamp;
     const resolvedLines: string[] = [];
-    for (const region of regions) {
+    regions.forEach((region, index) => {
       if ("ok" in region && region.ok) {
         resolvedLines.push(...region.ok);
       } else if ("conflict" in region && region.conflict) {
-        // conflict.a = ours, conflict.b = theirs — pick by LWW
-        const useOurs = ours.timestamp >= theirs.timestamp;
-        resolvedLines.push(...(useOurs ? region.conflict.a : region.conflict.b));
+        // conflict.a = ours, conflict.o = ancestor, conflict.b = theirs
+        const { a, o, b } = region.conflict;
+        const [older, newer] = oursIsNewer ? [b, a] : [a, b];
+        const bothAdded = isBlank(o);
+        resolvedLines.push(
+          ...(bothAdded ? joinAdditions(older, newer, index === regions.length - 1) : newer),
+        );
       }
-    }
+    });
 
-    return resolvedLines.join("");
+    return resolvedLines.join("\n");
   }
 }
