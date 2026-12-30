@@ -441,6 +441,206 @@ describe("moved and deleted folders", () => {
     await boxClient.triggerPublish();
     expect(hub.read("Kitchen/Recipes/a.md")).toBe(BASE);
     expect(hub.read("other.md")).toBe(BASE);
+
+    // Nor when a new file appears afterwards.
+    box.write("new.md", BASE);
+    await boxClient.triggerPublish();
+    await boxClient.triggerPublish();
+    expect(hub.read("Kitchen/Recipes/a.md")).toBe(BASE);
+    expect(hub.read("other.md")).toBe(BASE);
+  });
+
+  const removeFolder = (side: Side, folder: string): void =>
+    fs.rmSync(path.join(side.dir, folder), { recursive: true });
+
+  /** Pass requests through `intercept`, which can answer itself or call `send`. */
+  function interceptPublishes(
+    intercept: (body: { filename: string; deleted?: boolean }, send: () => Promise<Response>) => Promise<Response>,
+  ): void {
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) => {
+      const send = (): Promise<Response> => realFetch(input, init);
+      return typeof init?.body === "string" ? intercept(JSON.parse(init.body), send) : send();
+    });
+  }
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([true, false])("keeps the moved text when replacing a synced folder (connected: %s)", async (connected) => {
+    box.write("Recipes/a.md", "newer\n", 60);
+    box.write("Drafts/a.md", "older draft\n", 3600);
+    box.write("other.md", BASE);
+    const client = await connect(box);
+    if (!connected) await client.stop();
+    removeFolder(box, "Recipes");
+    move(box, "Drafts", "Recipes");
+    if (connected) await client.triggerPublish();
+    else await connect(box);
+    for (const side of [box, hub]) {
+      expect(side.read("Recipes/a.md")).toBe("older draft\n");
+      expect(side.read("Drafts/a.md")).toBeNull();
+    }
+  });
+
+  it("swaps two folders", async () => {
+    box.write("A/a.md", "a\n", 3600);
+    box.write("B/a.md", "b\n", 60);
+    const client = await connect(box);
+    move(box, "A", "tmp");
+    move(box, "B", "A");
+    move(box, "tmp", "B");
+    await client.triggerPublish();
+    for (const side of [box, hub]) {
+      expect(side.read("A/a.md")).toBe("b\n");
+      expect(side.read("B/a.md")).toBe("a\n");
+    }
+  });
+
+  it("keeps the old name if someone else created a file at the new one", async () => {
+    const [boxClient, macClient] = await connectBoth();
+    await boxClient.stop();
+    mac.write("Recipes/a.md", "mac\n");
+    await macClient.triggerPublish();
+    move(box, "Kitchen/Recipes", "Recipes");
+    await connect(box);
+    for (const side of [box, hub]) {
+      expect(side.read("Recipes/a.md")).toBe("mac\n");
+      expect(side.read("Kitchen/Recipes/a.md")).toBe(BASE);
+    }
+  });
+
+  it("moves a folder after a fetch has cleaned up the ID map", async () => {
+    const [boxClient] = await connectBoth();
+    await boxClient.stop();
+    move(box, "Kitchen/Recipes", "Recipes");
+    await new ReservoirImpl(box.dir).syncContentTracking();
+    await connect(box);
+    await expectMoved();
+  });
+
+  it("deletes a folder that was removed during a publish cycle", async () => {
+    const [boxClient] = await connectBoth();
+    box.write("other.md", "edit\n");
+    interceptPublishes(async (_body, send) => {
+      const response = await send();
+      fs.rmSync(path.join(box.dir, "Kitchen"), { recursive: true, force: true });
+      return response;
+    });
+    await boxClient.triggerPublish();
+    await boxClient.triggerPublish();
+    expect(hub.read("Kitchen/Recipes/a.md")).toBeNull();
+    expect(box.read("Kitchen/Recipes/a.md")).toBeNull();
+  });
+
+  it("deletes a folder right after receiving an update to it", async () => {
+    const [boxClient, macClient] = await connectBoth();
+    mac.write("Kitchen/Recipes/a.md", "mac\n");
+    mac.write("Kitchen/new.md", "new\n");
+    await macClient.triggerPublish();
+    await vi.waitFor(() => {
+      expect(box.read("Kitchen/Recipes/a.md.res-version.json")).toContain('"v2"');
+      expect(box.read("Kitchen/new.md.res-version.json")).not.toBeNull();
+    });
+    removeFolder(box, "Kitchen");
+    await boxClient.triggerPublish();
+    await vi.waitFor(() => {
+      for (const side of [box, hub, mac]) {
+        expect(side.read("Kitchen/Recipes/a.md")).toBeNull();
+        expect(side.read("Kitchen/new.md")).toBeNull();
+      }
+    });
+  });
+
+  it("moves one folder and deletes all the others", async () => {
+    box.write("A/a.md", BASE);
+    box.write("B/b.md", BASE);
+    const client = await connect(box);
+    move(box, "A", "C");
+    removeFolder(box, "B");
+    await client.triggerPublish();
+    expect(hub.read("C/a.md")).toBe(BASE);
+    expect(hub.read("A/a.md")).toBeNull();
+    expect(hub.read("B/b.md")).toBeNull();
+  });
+
+  it("syncs everything else when the server refuses a deletion, and retries it", async () => {
+    const [boxClient] = await connectBoth();
+    removeFolder(box, "Kitchen");
+    box.write("other.md", "edit\n");
+    interceptPublishes(async (body, send) => (body.deleted ? new Response("{}", { status: 500 }) : send()));
+    await boxClient.triggerPublish();
+    expect(hub.read("other.md")).toBe("edit\n");
+    expect(hub.read("Kitchen/Recipes/a.md")).toBe(BASE);
+
+    vi.unstubAllGlobals();
+    await boxClient.triggerPublish();
+    expect(hub.read("Kitchen/Recipes/a.md")).toBeNull();
+  });
+
+  it("never deletes a moved file the server refuses to accept", async () => {
+    const [boxClient] = await connectBoth();
+    await boxClient.stop();
+    move(box, "Kitchen/Recipes", "Recipes");
+    interceptPublishes(async () => new Response("{}", { status: 500 }));
+    const client = await connect(box);
+    expect(box.read("Recipes/a.md")).toBe(BASE);
+    expect(hub.read("Kitchen/Recipes/a.md")).toBe(BASE);
+
+    vi.unstubAllGlobals();
+    await client.triggerPublish();
+    expect(hub.read("Recipes/a.md")).toBe(BASE);
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "does not treat an unreadable folder as deleted",
+    async () => {
+      const [boxClient] = await connectBoth();
+      const folder = path.join(box.dir, "Kitchen");
+      fs.chmodSync(folder, 0);
+      try {
+        await boxClient.triggerPublish();
+      } finally {
+        fs.chmodSync(folder, 0o755);
+      }
+      expect(hub.read("Kitchen/Recipes/a.md")).toBe(BASE);
+    },
+  );
+
+  it("does not delete files when the content root changes", async () => {
+    for (const file of ["notes/README.md", "notes/b.md", "wiki/README.md"]) box.write(file, BASE, 60);
+    const { channelController } = new ReservoirImpl(box.dir);
+    await channelController.editChannel("wiki", { contentRoot: "notes" });
+    const client = await connect(box);
+    expect(hub.read("b.md")).toBe(BASE);
+    await channelController.editChannel("wiki", { contentRoot: "wiki" });
+    await client.triggerPublish();
+    expect(hub.read("b.md")).toBe(BASE);
+  });
+
+  it("does not republish a folder whose name starts with a space", async () => {
+    box.write(" Recipes/a.md", BASE);
+    const client = await connect(box);
+    const published: string[] = [];
+    interceptPublishes(async (body, send) => {
+      published.push(body.filename);
+      return send();
+    });
+    await client.triggerPublish();
+    expect(published).toEqual([]);
+  });
+
+  it("keeps one copy on the server after a rename that only changes case", async () => {
+    box.write("recipes/a.md", BASE, 60);
+    box.write("other.md", BASE);
+    const client = await connect(box);
+    move(box, "recipes", "Recipes");
+    box.write("Recipes/a.md", "edit\n");
+    await client.triggerPublish();
+    await client.stop();
+    await connect(box);
+    expect(box.read("Recipes/a.md")).toBe("edit\n");
+    const folders = fs.readdirSync(hub.dir).filter((name) => name.toLowerCase() === "recipes");
+    expect(folders).toHaveLength(1);
+    expect(hub.read(`${folders[0]}/a.md`)).toBe("edit\n");
   });
 });
 

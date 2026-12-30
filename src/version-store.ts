@@ -19,6 +19,8 @@ export interface ContentVersion {
 export interface SyncSource {
   serverUrl: string;
   serverChannelId: string;
+  /** Where the file was when last synced, relative to the reservoir. Shows whether it was moved. */
+  path?: string;
 }
 
 export interface VersionSidecar {

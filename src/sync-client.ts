@@ -3,7 +3,7 @@ import * as path from "path";
 import { ChannelControllerImpl } from "./channel-controller";
 import { ChangeDetector } from "./change-detector";
 import { ContentIdAllocator } from "./content-id-allocator";
-import { VersionStore, type VersionSidecar, type ContentVersion } from "./version-store";
+import { VersionStore, type VersionSidecar, type ContentVersion, type SyncSource } from "./version-store";
 import { UnsafeAutoMerge, type MergeStrategy } from "./merge-strategy";
 import { Logger } from "./logger";
 import { RelativePathHelper } from "./relative-path-helper";
@@ -27,6 +27,31 @@ const SSE_SILENCE_TIMEOUT_MS = 90_000;
 const SYNC_BASE_DIR = ".res/sync-base";
 /** How often to merge and resend a file in one cycle if others keep changing it. */
 const MAX_PUBLISH_ATTEMPTS = 3;
+
+/** Whether nothing exists at a path. False if we can't tell, such as in an unreadable folder. */
+function isMissing(target: string): boolean {
+  try {
+    fs.lstatSync(target);
+    return false;
+  } catch (err) {
+    const { code } = err as NodeJS.ErrnoException;
+    return code === "ENOENT" || code === "ENOTDIR";
+  }
+}
+
+/** A path as a case-insensitive disk would compare it. */
+function foldPath(target: string): string {
+  return target.normalize().toLowerCase();
+}
+
+function isSameFile(a: string, b: string): boolean {
+  try {
+    const [statA, statB] = [fs.statSync(a), fs.statSync(b)];
+    return statA.dev === statB.dev && statA.ino === statB.ino;
+  } catch {
+    return false;
+  }
+}
 
 export type SyncClientStatus =
   | { state: "starting" }
@@ -74,9 +99,12 @@ export class SyncClient {
 
   /**
    * Files in sync with the server when last seen, by filename. Deleting or moving a folder takes the
-   * sidecars with it, so this is the only trace of the files that were there.
+   * sidecars with it, so this is the only trace of the files that were there. An entry stays until
+   * the server has answered its deletion. Use through `known`.
    */
-  private readonly known = new Map<string, VersionSidecar>();
+  private knownFiles = new Map<string, VersionSidecar>();
+  /** The content root that the filenames in `knownFiles` are relative to. */
+  private knownRoot: string | undefined;
 
   private stopController = new AbortController();
   private publishTimer: ReturnType<typeof setInterval> | undefined;
@@ -264,10 +292,17 @@ export class SyncClient {
     try {
       if (event === "content-updated") {
         const update = JSON.parse(data) as ContentUpdatedEvent;
-        if (this.isGone(update.filename)) await this.reconcileRemovedPaths();
+        if (this.isUnpublishedMove(update.filename)) await this.reconcileRemovedPaths();
+        if (this.isUnpublishedMove(update.filename)) return;
+        if (this.isGone(update.filename)) {
+          const unchanged = this.isKnownVersion(update);
+          await this.reconcileRemovedPaths();
+          if (unchanged && this.subscription.syncDeletions) return; // a late event for what we deleted
+        }
         await this.applyServerContent(update);
       } else if (event === "content-deleted") {
         const { filename } = JSON.parse(data) as ContentDeletedEvent;
+        if (this.isUnpublishedMove(filename)) return;
         await this.applyServerDeletion(filename);
       } else {
         this.logger.debug(`[sync] unknown event: ${event}`);
@@ -300,8 +335,12 @@ export class SyncClient {
 
       // Record offline edits before looking at the server's copies.
       await this.changeDetector.scanAll();
+      const mappings = this.idAllocator.loadMappings();
       for (const item of items) {
+        // Deleted here, but the server has not accepted that yet; the next cycle tries again.
+        if (this.isGone(item.filename) && this.isKnownVersion(item)) continue;
         try {
+          if (this.isUnpublishedMove(item.filename, mappings)) continue;
           await this.applyServerContent(item);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -318,11 +357,17 @@ export class SyncClient {
   private async applyMissingFiles(serverFilenames: Set<string>): Promise<void> {
     if (!this.subscription.syncDeletions) return;
     const missing: string[] = [];
+    const mappings = this.idAllocator.loadMappings();
+    const spellings = new Map([...serverFilenames].map((name) => [foldPath(name), name]));
     for (const mdPath of this.listTrackedFiles()) {
       const filename = path.relative(this.contentRoot(), mdPath);
       if (serverFilenames.has(filename) || !fs.existsSync(mdPath)) continue;
+      const spelling = spellings.get(foldPath(filename));
+      if (spelling && isSameFile(path.join(this.contentRoot(), spelling), mdPath)) continue;
       const sidecar = this.versionStore.read(mdPath);
-      if (sidecar && this.syncedVersion(sidecar)) missing.push(filename);
+      if (!sidecar || !this.syncedVersion(sidecar)) continue;
+      if (this.movedFrom(mdPath, sidecar, mappings)) continue; // not published under this name yet
+      missing.push(filename);
     }
     if (missing.length > 0 && serverFilenames.size === 0) {
       this.logger.error(
@@ -465,6 +510,11 @@ export class SyncClient {
     return sidecar.chain.find((v) => v.id === sidecar.lastPublishedVersionId);
   }
 
+  private source(): SyncSource {
+    const { serverUrl, serverChannelId } = this.subscription;
+    return { serverUrl, serverChannelId };
+  }
+
   private basePath(contentId: string): string {
     return path.join(this.reservoirDir, SYNC_BASE_DIR, contentId);
   }
@@ -522,15 +572,16 @@ export class SyncClient {
       fs.writeFileSync(basePath, content);
     }
 
-    await this.versionStore.write(mdPath, {
+    const updated: VersionSidecar = {
       contentId,
       chain,
-      source: {
-        serverUrl: this.subscription.serverUrl,
-        serverChannelId: this.subscription.serverChannelId,
-      },
+      source: { ...this.source(), path: relPath },
       lastPublishedVersionId: synced.id,
-    });
+    };
+    await this.versionStore.write(mdPath, updated);
+    const filename = path.relative(this.contentRoot(), mdPath);
+    if (hash === null) this.known.delete(filename);
+    else this.known.set(filename, updated);
   }
 
   // ─── Publishing local changes ─────────────────────────────────────────────
@@ -560,8 +611,18 @@ export class SyncClient {
 
   // ─── Moved and deleted folders ────────────────────────────────────────────
 
+  /** Files last seen in sync. Starts over if the channel's content root changes. */
+  private get known(): Map<string, VersionSidecar> {
+    const root = this.contentRoot();
+    if (root !== this.knownRoot) {
+      this.knownRoot = root;
+      this.knownFiles = new Map();
+    }
+    return this.knownFiles;
+  }
+
+  /** Add the files that were already in sync. Files that have vanished stay, to be reconciled. */
   private rememberSyncedFiles(): void {
-    this.known.clear();
     for (const mdPath of this.listTrackedFiles()) {
       const sidecar = this.versionStore.read(mdPath);
       if (!sidecar || !fs.existsSync(mdPath) || !this.syncedVersion(sidecar)) continue;
@@ -573,7 +634,48 @@ export class SyncClient {
   private isGone(filename: string): boolean {
     if (!this.known.has(filename)) return false;
     const mdPath = path.join(this.contentRoot(), filename);
-    return !fs.existsSync(mdPath) && !fs.existsSync(VersionStore.sidecarPath(mdPath));
+    return isMissing(mdPath) && isMissing(VersionStore.sidecarPath(mdPath));
+  }
+
+  /** Whether the server's copy is the one we last had in sync. */
+  private isKnownVersion(item: SyncContentItem): boolean {
+    const sidecar = this.known.get(item.filename);
+    return !!sidecar && this.syncedVersion(sidecar)?.hash === hashContent(item.content);
+  }
+
+  /** Where a file was before it was moved or copied here with its sidecar, relative to the reservoir. */
+  private movedFrom(
+    mdPath: string,
+    sidecar: VersionSidecar,
+    mappings: Record<string, string>,
+  ): string | undefined {
+    const relPath = this.relativePathHelper.toRelativePath(mdPath);
+    const recorded = sidecar.source?.path;
+    if (recorded !== undefined) {
+      return recorded.normalize() === relPath.normalize() ? undefined : recorded;
+    }
+    // Sidecars from older versions have no path. The ID map does, without surrounding spaces.
+    const mapped = mappings[sidecar.contentId];
+    return mapped?.normalize() === relPath.trim().normalize() ? undefined : mapped;
+  }
+
+  /**
+   * Whether the file at this name was moved here and not published yet. Its sidecar describes the
+   * old name, so the server's copy of this name must not be applied to it.
+   */
+  private isUnpublishedMove(
+    filename: string,
+    mappings: Record<string, string> = this.idAllocator.loadMappings(),
+  ): boolean {
+    const mdPath = resolveSyncPath(this.contentRoot(), filename);
+    const sidecar = this.versionStore.read(mdPath);
+    if (!sidecar || !fs.existsSync(mdPath)) return false;
+    const relPath = this.relativePathHelper.toRelativePath(mdPath);
+    const from = this.movedFrom(mdPath, sidecar, mappings);
+    // The same file under another spelling, on a case-insensitive disk, was not moved.
+    return from !== undefined && !(
+      foldPath(from) === foldPath(relPath) && isSameFile(path.join(this.reservoirDir, from), mdPath)
+    );
   }
 
   /**
@@ -582,37 +684,135 @@ export class SyncClient {
    *
    * A sidecar that arrived with a moved file says it is in sync, but the server has never heard of
    * the new name. Left alone, the file would never be published and would look deleted by the server.
-   * So publish the deletion of the old name, then start a new history for the new one. If the server
-   * can't be reached this throws and leaves the sidecar as it was, to try again later.
+   *
+   * Anything the server refuses is left as it was, to try again next time. If the server can't be
+   * reached this throws.
    */
   private async reconcileRemovedPaths(): Promise<void> {
     const root = this.contentRoot();
+    const knownBefore = this.known.size;
     const mappings = this.idAllocator.loadMappings();
+    const waiting = new Set<string>();
     for (const mdPath of this.listTrackedFiles()) {
       const sidecar = this.versionStore.read(mdPath);
-      const originalPath = sidecar && mappings[sidecar.contentId];
-      if (!sidecar || !originalPath || !fs.existsSync(mdPath)) continue;
-      if (originalPath.normalize() === this.relativePathHelper.toRelativePath(mdPath).normalize()) continue;
+      if (!sidecar || !fs.existsSync(mdPath)) continue;
+      const originalPath = this.movedFrom(mdPath, sidecar, mappings);
+      if (!originalPath) continue;
 
       const original = path.join(this.reservoirDir, originalPath);
       const filename = path.relative(root, original);
       const inChannel = !filename.startsWith("..") && !path.isAbsolute(filename);
       // If the original is still there, this is a copy.
-      if (inChannel && !fs.existsSync(original)) await this.publishRemoval(filename, sidecar);
-      fs.rmSync(VersionStore.sidecarPath(mdPath), { force: true });
-      await this.changeDetector.scanFile(mdPath);
+      const oldName = inChannel && isMissing(original) ? filename : undefined;
+      const done = await this.publishMoved(mdPath, sidecar, oldName);
+      if (!done && oldName) waiting.add(oldName);
     }
 
-    const gone = [...this.known].filter(([filename]) => this.isGone(filename));
-    if (gone.length > 0 && gone.length === this.known.size) {
+    const gone = [...this.known].filter(([filename]) => !waiting.has(filename) && this.isGone(filename));
+    if (gone.length > 0 && gone.length === knownBefore) {
       this.logger.error(`[sync] all ${gone.length} synced files disappeared; not deleting them on the server`);
+      // Forget them, or they would be deleted as soon as one new file appears.
+      for (const [filename] of gone) this.known.delete(filename);
       return;
     }
     for (const [filename, sidecar] of gone) await this.publishRemoval(filename, sidecar);
   }
 
-  /** Delete a file on the server, unless it has been edited there since. */
-  private async publishRemoval(filename: string, sidecar: VersionSidecar): Promise<void> {
+  /**
+   * Publish a moved or copied file under its new name and, if it was moved, delete the old name.
+   * The old name is only deleted once the server has the text under the new one. Returns false if
+   * the server refused.
+   */
+  private async publishMoved(
+    mdPath: string,
+    moved: VersionSidecar,
+    oldName: string | undefined,
+  ): Promise<boolean> {
+    let content: string;
+    try {
+      content = fs.readFileSync(mdPath, "utf-8");
+    } catch {
+      return false;
+    }
+    const filename = path.relative(this.contentRoot(), mdPath);
+    // On a case-insensitive server both names are one file, so deleting last would delete the new one.
+    const removeFirst = oldName !== undefined && foldPath(oldName) === foldPath(filename);
+    if (removeFirst && !(await this.publishRemoval(oldName, moved))) return false;
+
+    const sidecar = await this.startHistory(mdPath, content, moved);
+    const result = await this.sendPublish({
+      filename,
+      content,
+      localVersionChain: sidecar.chain,
+      baseHash: this.syncedVersion(sidecar)?.hash ?? null,
+    });
+    if (!result) return false;
+
+    const accepted = result.content === content;
+    if (oldName !== undefined && !removeFirst) {
+      if (accepted) {
+        if (!(await this.publishRemoval(oldName, moved))) return false;
+      } else {
+        // Someone else changed the file at the new name, and merging may drop some of our text.
+        this.logger.info(`[sync] keeping ${oldName}: ${filename} was also changed on the server`);
+        this.known.delete(oldName);
+      }
+    }
+
+    await this.versionStore.write(mdPath, sidecar);
+    if (accepted) {
+      await this.markSynced(mdPath, sidecar, result.serverVersionChain, hashContent(content), content);
+      this.logger.info(`[sync] published ${filename}`);
+    } else {
+      await this.applyServerContent({
+        filename,
+        content: result.content,
+        versionChain: result.serverVersionChain,
+      });
+    }
+    return true;
+  }
+
+  /**
+   * A new history for a file that was moved to this path. If another file was synced here before, the
+   * moved file is an edit of that one.
+   */
+  private async startHistory(
+    mdPath: string,
+    content: string,
+    moved: VersionSidecar,
+  ): Promise<VersionSidecar> {
+    const contentId = await this.idAllocator.assignIdToFile(this.relativePathHelper.toRelativePath(mdPath));
+    const hash = hashContent(content);
+    const timestamp = new Date(Math.min(fs.statSync(mdPath).mtimeMs, Date.now())).toISOString();
+
+    let replaced: string | undefined;
+    if (contentId !== moved.contentId) {
+      try {
+        replaced = fs.readFileSync(this.basePath(contentId), "utf-8");
+      } catch {
+        // Nothing was synced here before.
+      }
+    }
+    if (replaced === undefined) {
+      return { contentId, chain: [{ id: "v1", parentIds: [], hash, timestamp }] };
+    }
+    return {
+      contentId,
+      chain: [
+        { id: "v1", parentIds: [], hash: hashContent(replaced), timestamp: new Date(0).toISOString() },
+        { id: "v2", parentIds: ["v1"], hash, timestamp },
+      ],
+      source: this.source(),
+      lastPublishedVersionId: "v1",
+    };
+  }
+
+  /**
+   * Delete a file on the server, unless it has been edited there since. Returns false if the server
+   * refused.
+   */
+  private async publishRemoval(filename: string, sidecar: VersionSidecar): Promise<boolean> {
     const synced = this.syncedVersion(sidecar);
     if (this.subscription.syncDeletions && synced) {
       const result = await this.sendPublish({
@@ -622,19 +822,36 @@ export class SyncClient {
         baseHash: synced.hash,
         deleted: true,
       });
-      if (!result) throw new Error(`could not delete ${filename} on the server`);
-      this.logger.info(
-        result.serverVersionChain.length === 0
-          ? `[sync] published deletion of ${filename}`
-          : `[sync] keeping ${filename}: deleted here but edited on the server`,
-      );
+      if (!result) return false;
+      if (result.serverVersionChain.length === 0) {
+        fs.rmSync(this.basePath(sidecar.contentId), { force: true });
+        this.logger.info(`[sync] published deletion of ${filename}`);
+      } else {
+        this.logger.info(`[sync] keeping ${filename}: deleted here but edited on the server`);
+      }
     }
     this.known.delete(filename);
+    return true;
   }
 
-  /** Paths of all .md files with a sidecar, including files that have been deleted. */
+  /**
+   * Paths of all .md files with a sidecar, including files that have been deleted.
+   *
+   * On a case-insensitive disk, renaming `recipes` to `Recipes` leaves the same files under both
+   * names. Keep using the name they were synced under, so the server doesn't get a second copy.
+   */
   private listTrackedFiles(): string[] {
     const results: string[] = [];
+    const mapped = Object.values(this.idAllocator.loadMappings());
+    const exact = new Set(mapped);
+    const spellings = new Map(mapped.map((relPath) => [foldPath(relPath), relPath]));
+    const syncedSpelling = (mdPath: string): string => {
+      const relPath = this.relativePathHelper.toRelativePath(mdPath).trim();
+      const spelling = spellings.get(foldPath(relPath));
+      if (!spelling || exact.has(relPath)) return mdPath;
+      const candidate = path.join(this.reservoirDir, spelling);
+      return isSameFile(candidate, mdPath) ? candidate : mdPath;
+    };
     const walk = (dir: string): void => {
       let entries: fs.Dirent[];
       try {
@@ -646,7 +863,7 @@ export class SyncClient {
         const absPath = path.join(dir, entry.name);
         if (entry.isDirectory()) walk(absPath);
         else if (entry.name.endsWith(".md.res-version.json") && !entry.name.startsWith(".")) {
-          results.push(absPath.replace(/\.res-version\.json$/, ""));
+          results.push(syncedSpelling(absPath.replace(/\.res-version\.json$/, "")));
         }
       }
     };
