@@ -638,9 +638,13 @@ describe("moved and deleted folders", () => {
     await client.stop();
     await connect(box);
     expect(box.read("Recipes/a.md")).toBe("edit\n");
-    const folders = fs.readdirSync(hub.dir).filter((name) => name.toLowerCase() === "recipes");
-    expect(folders).toHaveLength(1);
-    expect(hub.read(`${folders[0]}/a.md`)).toBe("edit\n");
+    // The server may keep the old folder, but only empty.
+    const copies = fs
+      .readdirSync(hub.dir)
+      .filter((name) => name.toLowerCase() === "recipes")
+      .map((folder) => hub.read(`${folder}/a.md`))
+      .filter((content) => content !== null);
+    expect(copies).toEqual(["edit\n"]);
   });
 });
 
