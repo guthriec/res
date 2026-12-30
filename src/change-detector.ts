@@ -81,7 +81,10 @@ export class ChangeDetector {
 
   /**
    * Start watching the reservoir's content directories for changes.
-   * The watcher triggers a full scan whenever a filesystem event occurs.
+   * The watcher triggers a full scan whenever a filesystem event occurs on a
+   * path that a scan would visit. Internal files (`.res/`, dotfiles) are ignored:
+   * the background fetcher writes its status there on every heartbeat, which
+   * would otherwise re-hash the whole reservoir each time.
    *
    * `onWatchState` (if provided) is invoked once to report whether a recursive
    * filesystem watcher actually attached; callers can use `false` to install a
@@ -103,7 +106,7 @@ export class ChangeDetector {
           this.logger.error(`[change-detector] scan failed: ${message}`);
         });
       },
-      { onWatchState },
+      { onWatchState, ignore: shouldSkipRelativePath },
     );
 
     const cleanup = (): void => {

@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { writeJSONAtomicSync } from "../src/atomic-writes";
 import { ChangeDetector } from "../src/change-detector";
 import { VersionStore, type VersionSidecar } from "../src/version-store";
 
@@ -148,6 +149,52 @@ describe("ChangeDetector", () => {
       const cleanup2 = detector.startWatching();
       expect(cleanup1).toBe(cleanup2);
       cleanup1();
+    });
+
+    describe("scan triggers", () => {
+      // Comfortably longer than the watcher's 250 ms debounce.
+      const SETTLE_MS = 700;
+      const settle = (): Promise<void> => new Promise((r) => setTimeout(r, SETTLE_MS));
+
+      it.each([
+        ".res-fetcher-status.json",
+        ".res-content-id.map.json",
+        path.join(".res", "channels", "channel-a.json"),
+      ])("does not rescan when the internal file %s is written", async (relPath) => {
+        fs.mkdirSync(path.join(tmpDir, ".res", "channels"), { recursive: true });
+        const scanAll = vi.spyOn(detector, "scanAll");
+        const cleanup = detector.startWatching();
+        try {
+          // Let events from the test's own directory setup drain first.
+          await settle();
+          scanAll.mockClear();
+
+          writeJSONAtomicSync(path.join(tmpDir, relPath), { heartbeat: 1 });
+          await settle();
+
+          expect(scanAll).not.toHaveBeenCalled();
+        } finally {
+          cleanup();
+        }
+      });
+
+      it("still records a version when content changes alongside an internal file", async () => {
+        const mdPath = writeMd("channel-a/hello.md", "v1\n");
+        await detector.scanAll();
+        const cleanup = detector.startWatching();
+        try {
+          await settle();
+
+          fs.writeFileSync(mdPath, "v2\n");
+          writeJSONAtomicSync(path.join(tmpDir, ".res-fetcher-status.json"), { heartbeat: 1 });
+
+          await vi.waitFor(() => expect(readSidecar(mdPath)!.chain).toHaveLength(2), {
+            timeout: 3000,
+          });
+        } finally {
+          cleanup();
+        }
+      });
     });
   });
 });

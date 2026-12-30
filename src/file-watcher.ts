@@ -8,6 +8,11 @@ export interface DirectoryWatcherOptions {
    */
   debounceMs?: number;
   /**
+   * Return true to drop events for a path (relative to the watched directory).
+   * Events that arrive without a path are never dropped.
+   */
+  ignore?: (relativePath: string) => boolean;
+  /**
    * Called once, synchronously, after the watcher setup attempt completes.
    * `true` when a recursive `fs.watch` is actively attached, `false` when the
    * directory is missing or the filesystem does not support recursive watching
@@ -54,7 +59,8 @@ export function createDirectoryWatcher(
   }
 
   try {
-    watcher = fs.watch(dir, { recursive: true }, () => {
+    watcher = fs.watch(dir, { recursive: true }, (_event, relativePath) => {
+      if (relativePath !== null && options?.ignore?.(relativePath)) return;
       scheduleCallback();
     });
   } catch {
