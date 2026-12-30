@@ -1,7 +1,5 @@
 import * as fs from "fs";
 import * as path from "path";
-import * as http from "http";
-import * as https from "https";
 import { ChannelControllerImpl } from "./channel-controller";
 import { ChangeDetector } from "./change-detector";
 import { ContentIdAllocator } from "./content-id-allocator";
@@ -9,6 +7,7 @@ import { VersionStore, type VersionSidecar, type ContentVersion } from "./versio
 import { UnsafeAutoMerge, type MergeStrategy } from "./merge-strategy";
 import { Logger } from "./logger";
 import { RelativePathHelper } from "./relative-path-helper";
+import { SerialQueue, hashContent, resolveSyncPath, tipOf } from "./sync-common";
 import type {
   PublishRequest,
   PublishResponse,
@@ -21,6 +20,19 @@ import type {
 const PUBLISH_TICK_MS = 10_000;
 const SSE_RECONNECT_DELAY_MS = 5_000;
 const MAX_RECONNECT_DELAY_MS = 60_000;
+const REQUEST_TIMEOUT_MS = 60_000;
+/** The server sends a heartbeat every 30s; treat a longer silence as a dead connection. */
+const SSE_SILENCE_TIMEOUT_MS = 90_000;
+/** Last synced text of each file, named by content ID. Needed to merge line by line. */
+const SYNC_BASE_DIR = ".res/sync-base";
+/** How often to merge and resend a file in one cycle if others keep changing it. */
+const MAX_PUBLISH_ATTEMPTS = 3;
+
+export type SyncClientStatus =
+  | { state: "starting" }
+  | { state: "connected"; sseConnected: boolean }
+  | { state: "reconnecting"; attempt: number; delayMs: number }
+  | { state: "error"; message: string; context: "initial-pull" | "sse" | "publish" };
 
 export interface SyncClientSubscription {
   serverUrl: string;
@@ -30,8 +42,23 @@ export interface SyncClientSubscription {
   secret?: string;
   /** When true, deletions propagate both ways (destructive — opt-in). */
   syncDeletions?: boolean;
+  /** Called when the client's connection status changes. */
+  onStatusChange?: (status: SyncClientStatus) => void;
 }
 
+/**
+ * Two-way sync between a local channel and a server channel.
+ *
+ * Each file's sidecar records the last version both sides agreed on
+ * (`lastPublishedVersionId`). That tells an unsynced local edit apart from a
+ * stale copy:
+ *
+ * - only the server changed → take the server's copy
+ * - only the local file changed → keep it and publish it
+ * - both changed → merge line by line against the last synced text, and publish
+ *   the result; where the same lines changed, the last writer wins by edit time
+ * - one side deleted while the other edited → the edit wins
+ */
 export class SyncClient {
   private readonly reservoirDir: string;
   private readonly subscription: SyncClientSubscription;
@@ -39,12 +66,15 @@ export class SyncClient {
   private readonly idAllocator: ContentIdAllocator;
   private readonly versionStore: VersionStore;
   private readonly changeDetector: ChangeDetector;
-  private readonly mergeStrategy: MergeStrategy;
+  private readonly mergeStrategy: MergeStrategy = new UnsafeAutoMerge();
   private readonly logger: Logger;
   private readonly relativePathHelper: RelativePathHelper;
+  /** Pulls, server events and publishes all touch the same files, so run them one at a time. */
+  private readonly queue = new SerialQueue();
 
-  private stopRequested = false;
+  private stopController = new AbortController();
   private publishTimer: ReturnType<typeof setInterval> | undefined;
+  private queuedPublish: Promise<void> | undefined;
 
   constructor(reservoirDir: string, subscription: SyncClientSubscription) {
     this.reservoirDir = path.resolve(reservoirDir);
@@ -53,21 +83,19 @@ export class SyncClient {
     this.idAllocator = ContentIdAllocator.forReservoir(this.reservoirDir);
     this.versionStore = new VersionStore(this.reservoirDir);
     this.changeDetector = new ChangeDetector(this.reservoirDir);
-    this.mergeStrategy = new UnsafeAutoMerge();
     this.logger = Logger.fromEnvironment();
     this.relativePathHelper = new RelativePathHelper(this.reservoirDir);
   }
 
+  /** Start syncing. Resolves once the first connection attempt has finished, successful or not. */
   async start(): Promise<void> {
-    this.stopRequested = false;
+    this.stopController = new AbortController();
 
-    // Ensure local channel exists
     const channels = this.channelController.listChannels();
-    const localChannel = channels.find((c) => c.id === this.subscription.localChannelId);
-    if (!localChannel) {
-      this.logger.info(
-        `[sync] local channel "${this.subscription.localChannelId}" not found, skipping subscription`,
-      );
+    if (!channels.some((c) => c.id === this.subscription.localChannelId)) {
+      const message = `local channel "${this.subscription.localChannelId}" not found`;
+      this.logger.error(`[sync] ${message}, skipping subscription`);
+      this.emitStatus({ state: "error", message, context: "initial-pull" });
       return;
     }
 
@@ -75,459 +103,451 @@ export class SyncClient {
       `[sync] starting sync: ${this.subscription.serverUrl}/${this.subscription.serverChannelId}` +
         ` → ${this.subscription.localChannelId}`,
     );
+    this.emitStatus({ state: "starting" });
 
-    // 1. Initial pull
-    await this.initialPull();
-
-    // 2. Scan for local changes so they get sidecars before publish loop starts
-    this.logger.debug("[sync] scanning local files for changes...");
-    await this.changeDetector.scanAll();
-
-    // 3. Start SSE subscription (runs concurrently)
-    this.runSseLoop();
-
-    // 4. Start publish loop
-    this.logger.debug(`[sync] publish loop every ${PUBLISH_TICK_MS / 1000}s`);
-    this.publishTimer = setInterval(() => this.publishIfNeeded(), PUBLISH_TICK_MS);
+    await new Promise<void>((resolve) => {
+      void this.runConnectionLoop(resolve);
+    });
+    if (this.stopRequested) return;
+    this.publishTimer = setInterval(() => void this.publishIfNeeded(), PUBLISH_TICK_MS);
   }
 
   async stop(): Promise<void> {
-    this.stopRequested = true;
+    this.stopController.abort();
     if (this.publishTimer) {
       clearInterval(this.publishTimer);
       this.publishTimer = undefined;
     }
+    // Let in-flight work finish so nothing touches the files after stop() returns.
+    await this.queue.run(async () => undefined);
   }
 
   /**
-   * Trigger an immediate publish cycle. Safe to call frequently — internally
-   * debounces via scanAll which skips unchanged files. Designed to be called
+   * Trigger an immediate publish cycle. Safe to call frequently — calls made
+   * while a cycle is waiting to start share that cycle. Designed to be called
    * from Obsidian vault events.
    */
   async triggerPublish(): Promise<void> {
-    if (this.stopRequested) return;
     await this.publishIfNeeded();
   }
 
-  // ─── HTTP helper ──────────────────────────────────────────────────────
+  // ─── HTTP helpers ─────────────────────────────────────────────────────────
+
+  private get stopRequested(): boolean {
+    return this.stopController.signal.aborted;
+  }
+
+  private channelUrl(resource: "content" | "events" | "publish"): string {
+    const baseUrl = this.subscription.serverUrl.replace(/\/+$/, "");
+    return `${baseUrl}/api/v1/channels/${encodeURIComponent(this.subscription.serverChannelId)}/${resource}`;
+  }
 
   private authHeaders(): Record<string, string> {
     if (!this.subscription.secret) return {};
     return { Authorization: `Bearer ${this.subscription.secret}` };
   }
 
-  private async fetchWithAuth(url: string, options?: RequestInit): Promise<Response> {
-    const headers = { ...this.authHeaders(), ...(options?.headers as Record<string, string> ?? {}) };
-    return fetch(url, { ...options, headers });
-  }
-
-
-  // ─── Initial pull ─────────────────────────────────────────────────────────
-
-  private async initialPull(): Promise<void> {
-    const pullStart = Date.now();
-    const baseUrl = this.subscription.serverUrl.replace(/\/+$/, "");
-    const url = `${baseUrl}/api/v1/channels/${this.subscription.serverChannelId}/content`;
-
-    this.logger.debug(`[sync] initial pull from ${url}`);
+  /**
+   * Run a request that is aborted by stop(), or when `keepAlive` has not been
+   * called for `timeoutMs`.
+   */
+  private async withAbort<T>(
+    timeoutMs: number,
+    request: (signal: AbortSignal, keepAlive: () => void) => Promise<T>,
+  ): Promise<T> {
+    const controller = new AbortController();
+    const abort = (): void => controller.abort();
+    const stopSignal = this.stopController.signal;
+    if (stopSignal.aborted) abort();
+    stopSignal.addEventListener("abort", abort);
+    let timer = setTimeout(abort, timeoutMs);
+    const keepAlive = (): void => {
+      clearTimeout(timer);
+      timer = setTimeout(abort, timeoutMs);
+    };
     try {
-      const response = await this.fetchWithAuth(url);
-      if (!response.ok) {
-        this.logger.error(`[sync] initial pull failed: ${response.status} ${response.statusText}`);
-        return;
-      }
-
-      const data = (await response.json()) as SyncContentResponse;
-      this.logger.info(`[sync] initial pull: ${data.items.length} items`);
-      for (const item of data.items) {
-        this.logger.debug(`[sync] initial pull applying: ${item.filename}`);
-        await this.applyServerContent(item);
-      }
-      if (this.subscription.syncDeletions) {
-        const serverFilenames = new Set(data.items.map((i) => i.filename));
-        await this.reconcileDeletions(serverFilenames);
-      }
-      this.logger.info(`[sync] initial pull done: ${data.items.length} items in ${Date.now() - pullStart}ms`);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.logger.error(`[sync] initial pull error: ${message}`);
+      return await request(controller.signal, keepAlive);
+    } finally {
+      clearTimeout(timer);
+      stopSignal.removeEventListener("abort", abort);
     }
   }
 
-  // ─── SSE loop with auto-reconnect ─────────────────────────────────────────
+  // ─── Connection loop ──────────────────────────────────────────────────────
 
-  private async runSseLoop(): Promise<void> {
+  private async runConnectionLoop(onFirstAttemptDone: () => void): Promise<void> {
     let reconnectDelay = SSE_RECONNECT_DELAY_MS;
+    let attempt = 0;
 
     while (!this.stopRequested) {
       try {
-        const baseUrl = this.subscription.serverUrl.replace(/\/+$/, "");
-        const url = `${baseUrl}/api/v1/channels/${this.subscription.serverChannelId}/events`;
-
-        this.logger.debug(`[sync] SSE connecting to ${url}`);
-        const response = await this.fetchWithAuth(url);
-        if (!response.ok) {
-          throw new Error(`SSE connection failed: ${response.status}`);
-        }
-
-        this.logger.debug("[sync] SSE connected");
-        reconnectDelay = SSE_RECONNECT_DELAY_MS;
-
-        const reader = response.body!.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-
-        while (!this.stopRequested) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          buffer += decoder.decode(value, { stream: true });
-          const events = this.parseSseEvents(buffer);
-          buffer = events.remaining;
-
-          for (const { event, data } of events.parsed) {
-            if (event !== "heartbeat") {
-              this.logger.info(`[sync] SSE event: ${event}`);
-            }
-            await this.handleSseEvent(event, data);
+        await this.withAbort(SSE_SILENCE_TIMEOUT_MS, async (signal, keepAlive) => {
+          const response = await fetch(this.channelUrl("events"), {
+            headers: this.authHeaders(),
+            signal,
+          });
+          if (!response.ok || !response.body) {
+            throw new Error(`SSE connection failed: ${response.status}`);
           }
-        }
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        this.logger.error(`[sync] SSE disconnected: ${message}`);
-      }
 
+          // Subscribe first, then pull: anything that changed while we were
+          // disconnected is in the pull, and anything newer arrives as an event.
+          await this.pull();
+          keepAlive();
+          this.logger.info("[sync] connected");
+          this.emitStatus({ state: "connected", sseConnected: true });
+          reconnectDelay = SSE_RECONNECT_DELAY_MS;
+          attempt = 0;
+          void this.publishIfNeeded();
+          onFirstAttemptDone();
+
+          await this.readEvents(response.body, keepAlive);
+        });
+      } catch (err) {
+        if (!this.stopRequested) {
+          const message = err instanceof Error ? err.message : String(err);
+          this.logger.error(`[sync] disconnected: ${message}`);
+          this.emitStatus({ state: "error", message, context: "sse" });
+        }
+      }
+      onFirstAttemptDone();
       if (this.stopRequested) break;
 
-      this.logger.debug(`[sync] SSE reconnecting in ${reconnectDelay}ms`);
+      attempt++;
+      this.emitStatus({ state: "reconnecting", attempt, delayMs: reconnectDelay });
+      this.logger.debug(`[sync] reconnecting in ${reconnectDelay}ms`);
       await this.sleep(reconnectDelay);
       reconnectDelay = Math.min(reconnectDelay * 2, MAX_RECONNECT_DELAY_MS);
     }
   }
 
-  private parseSseEvents(buffer: string): {
-    parsed: Array<{ event: string; data: string }>;
-    remaining: string;
-  } {
-    const parsed: Array<{ event: string; data: string }> = [];
-    const lines = buffer.split("\n");
-    let currentEvent = "";
-    let currentData = "";
-    let remaining = "";
-    let i = 0;
+  private async readEvents(
+    body: ReadableStream<Uint8Array>,
+    keepAlive: () => void,
+  ): Promise<void> {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
 
-    for (; i < lines.length; i++) {
-      const line = lines[i];
-      if (line.startsWith("event: ")) {
-        currentEvent = line.slice(7).trim();
-      } else if (line.startsWith("data: ")) {
-        currentData = line.slice(6).trim();
-      } else if (line === "") {
-        if (currentEvent && currentData) {
-          parsed.push({ event: currentEvent, data: currentData });
+    while (!this.stopRequested) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      keepAlive();
+
+      // Events end with a blank line and may be split across any number of chunks.
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split("\n\n");
+      buffer = blocks.pop() ?? "";
+      for (const block of blocks) {
+        let event = "";
+        let data = "";
+        for (const line of block.split("\n")) {
+          if (line.startsWith("event: ")) event = line.slice(7).trim();
+          else if (line.startsWith("data: ")) data = line.slice(6);
         }
-        currentEvent = "";
-        currentData = "";
+        if (event && data) {
+          // Not awaited: a slow publish ahead in the queue must not look like a dead connection.
+          void this.queue.run(() => this.handleServerEvent(event, data));
+        }
       }
     }
-
-    // If the buffer doesn't end with a complete event (trailing newlines), keep it
-    if (currentEvent || currentData) {
-      remaining = lines.slice(i - (currentEvent || currentData ? 0 : 0)).join("\n");
-    }
-
-    return { parsed, remaining };
   }
 
-  private async handleSseEvent(event: string, data: string): Promise<void> {
-    if (event === "heartbeat") return;
-    if (event === "content-updated") {
-      try {
-        const eventData = JSON.parse(data) as ContentUpdatedEvent;
-        this.logger.info(`[sync] SSE content-updated: ${eventData.filename}`);
-        await this.applyServerContent({
-          filename: eventData.filename,
-          content: eventData.content,
-          versionChain: eventData.versionChain,
-        });
-        this.logger.debug(`[sync] SSE applied: ${eventData.filename}`);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        this.logger.error(`[sync] content-updated error: ${message}`);
+  private async handleServerEvent(event: string, data: string): Promise<void> {
+    if (event === "heartbeat" || this.stopRequested) return;
+    try {
+      if (event === "content-updated") {
+        const update = JSON.parse(data) as ContentUpdatedEvent;
+        await this.applyServerContent(update);
+      } else if (event === "content-deleted") {
+        const { filename } = JSON.parse(data) as ContentDeletedEvent;
+        await this.applyServerDeletion(filename);
+      } else {
+        this.logger.debug(`[sync] unknown event: ${event}`);
       }
-    } else if (event === "content-deleted") {
-      if (!this.subscription.syncDeletions) {
-        this.logger.debug(`[sync] ignoring content-deleted (syncDeletions disabled): ${data}`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.error(`[sync] ${event} error: ${message}`);
+    }
+  }
+
+  // ─── Applying server state ────────────────────────────────────────────────
+
+  private contentRoot(): string {
+    return this.channelController.resolveChannelContentRoot(this.subscription.localChannelId);
+  }
+
+  private async pull(): Promise<void> {
+    await this.queue.run(async () => {
+      const start = Date.now();
+      const { items } = await this.withAbort(REQUEST_TIMEOUT_MS, async (signal) => {
+        const response = await fetch(this.channelUrl("content"), {
+          headers: this.authHeaders(),
+          signal,
+        });
+        if (!response.ok) throw new Error(`pull failed: ${response.status}`);
+        return (await response.json()) as SyncContentResponse;
+      });
+
+      // Record offline edits before looking at the server's copies.
+      await this.changeDetector.scanAll();
+      for (const item of items) {
+        try {
+          await this.applyServerContent(item);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          this.logger.error(`[sync] failed to apply ${item.filename}: ${message}`);
+        }
+      }
+      await this.applyMissingFiles(new Set(items.map((item) => item.filename)));
+      this.logger.info(`[sync] pulled ${items.length} items in ${Date.now() - start}ms`);
+    });
+  }
+
+  /** Delete local files that were synced before but no longer exist on the server. */
+  private async applyMissingFiles(serverFilenames: Set<string>): Promise<void> {
+    if (!this.subscription.syncDeletions) return;
+    const missing: string[] = [];
+    for (const mdPath of this.listTrackedFiles()) {
+      const filename = path.relative(this.contentRoot(), mdPath);
+      if (serverFilenames.has(filename) || !fs.existsSync(mdPath)) continue;
+      const sidecar = this.versionStore.read(mdPath);
+      if (sidecar && this.syncedVersion(sidecar)) missing.push(filename);
+    }
+    if (missing.length > 0 && serverFilenames.size === 0) {
+      this.logger.error(
+        `[sync] server channel is empty; not deleting ${missing.length} previously synced local files`,
+      );
+      return;
+    }
+    for (const filename of missing) await this.applyServerDeletion(filename);
+  }
+
+  private async applyServerDeletion(filename: string): Promise<void> {
+    if (!this.subscription.syncDeletions) {
+      this.logger.debug(`[sync] ignoring deletion of ${filename} (syncDeletions disabled)`);
+      return;
+    }
+    const mdPath = resolveSyncPath(this.contentRoot(), filename);
+    await this.changeDetector.scanFile(mdPath);
+    const sidecar = this.versionStore.read(mdPath);
+    if (!sidecar) return;
+    const tip = tipOf(sidecar.chain);
+    if (tip && tip.hash !== null && this.syncedVersion(sidecar)?.id !== tip.id) {
+      this.logger.info(`[sync] keeping ${filename}: deleted on the server but edited locally`);
+      return;
+    }
+    fs.rmSync(mdPath, { force: true });
+    fs.rmSync(VersionStore.sidecarPath(mdPath), { force: true });
+    fs.rmSync(this.basePath(sidecar.contentId), { force: true });
+    this.logger.info(`[sync] deleted ${filename}`);
+  }
+
+  /**
+   * Bring a local file in line with the server's copy, keeping any local edit.
+   * If both changed, the file ends up with the merged text, recorded as a local
+   * edit on top of the server's version so that it gets published.
+   */
+  private async applyServerContent(item: SyncContentItem): Promise<void> {
+    const mdPath = resolveSyncPath(this.contentRoot(), item.filename);
+    await this.changeDetector.scanFile(mdPath);
+
+    const serverHash = hashContent(item.content);
+    const serverTip = tipOf(item.versionChain);
+    const sidecar = this.versionStore.read(mdPath);
+    const localTip = tipOf(sidecar?.chain);
+
+    if (sidecar && localTip) {
+      const synced = this.syncedVersion(sidecar);
+      const locallyChanged = synced?.id !== localTip.id;
+
+      // A delayed event can describe a version we have already moved past.
+      const syncedIndex = synced ? sidecar.chain.indexOf(synced) : -1;
+      const itemIndex = item.versionChain.length - 1;
+      const seen = itemIndex < syncedIndex ? sidecar.chain[itemIndex] : undefined;
+      if (seen && serverTip && seen.hash === serverTip.hash && seen.timestamp === serverTip.timestamp) {
         return;
       }
-      try {
-        const eventData = JSON.parse(data) as ContentDeletedEvent;
-        this.logger.info(`[sync] SSE content-deleted: ${eventData.filename}`);
-        await this.deleteLocalFile(eventData.filename);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        this.logger.error(`[sync] content-deleted error: ${message}`);
+
+      if (localTip.hash === serverHash) {
+        if (locallyChanged || this.readBase(sidecar) === null) {
+          await this.markSynced(mdPath, sidecar, item.versionChain, serverHash, item.content);
+        }
+        return;
       }
-    } else {
-      this.logger.debug(`[sync] SSE unknown event: ${event}`);
+
+      if (locallyChanged && localTip.hash !== null) {
+        if (synced?.hash === serverHash) return; // only we changed it; publish will send it
+        await this.mergeServerContent(mdPath, item, sidecar, localTip);
+        return;
+      }
+      if (locallyChanged && this.subscription.syncDeletions && synced?.hash === serverHash) {
+        return; // we deleted it and the server has not changed; publish will send the deletion
+      }
+    }
+
+    fs.mkdirSync(path.dirname(mdPath), { recursive: true });
+    fs.writeFileSync(mdPath, item.content);
+    await this.markSynced(mdPath, sidecar, item.versionChain, serverHash, item.content);
+    this.logger.info(`[sync] updated ${item.filename}`);
+  }
+
+  /** Combine a local edit with a different edit from the server. */
+  private async mergeServerContent(
+    mdPath: string,
+    item: SyncContentItem,
+    sidecar: VersionSidecar,
+    localTip: ContentVersion,
+  ): Promise<void> {
+    const localContent = fs.readFileSync(mdPath, "utf-8");
+    const serverHash = hashContent(item.content);
+    const serverTip = tipOf(item.versionChain) ?? {
+      id: "v0",
+      parentIds: [],
+      hash: serverHash,
+      timestamp: new Date(0).toISOString(),
+    };
+    const base = this.readBase(sidecar);
+    // Without the last synced text, this keeps the newer file whole.
+    const merged = this.mergeStrategy.merge({
+      ancestor: this.syncedVersion(sidecar) ?? null,
+      ours: serverTip,
+      theirs: localTip,
+      ancestorContent: base,
+      oursContent: item.content,
+      theirsContent: localContent,
+    });
+
+    if (merged !== localContent) fs.writeFileSync(mdPath, merged);
+    const mergedHash = hashContent(merged);
+    const mergedTime = Math.max(Date.parse(localTip.timestamp), Date.parse(serverTip.timestamp) + 1);
+    await this.markSynced(
+      mdPath,
+      sidecar,
+      item.versionChain,
+      serverHash,
+      item.content,
+      mergedHash === serverHash
+        ? undefined
+        : { hash: mergedHash, timestamp: new Date(mergedTime).toISOString() },
+    );
+    this.logger.info(
+      base === null
+        ? `[sync] conflict on ${item.filename}: no common version to merge from, kept the newer file`
+        : `[sync] merged local and server edits to ${item.filename}`,
+    );
+  }
+
+  /**
+   * The last version this file and the server agreed on, if any. Ignores state
+   * left behind by a subscription to a different server or channel.
+   */
+  private syncedVersion(sidecar: VersionSidecar): ContentVersion | undefined {
+    const { source } = sidecar;
+    if (
+      source &&
+      (source.serverUrl.replace(/\/+$/, "") !== this.subscription.serverUrl.replace(/\/+$/, "") ||
+        source.serverChannelId !== this.subscription.serverChannelId)
+    ) {
+      return undefined;
+    }
+    return sidecar.chain.find((v) => v.id === sidecar.lastPublishedVersionId);
+  }
+
+  private basePath(contentId: string): string {
+    return path.join(this.reservoirDir, SYNC_BASE_DIR, contentId);
+  }
+
+  /** The last synced text, or null if it is missing or not what was last synced. */
+  private readBase(sidecar: VersionSidecar): string | null {
+    const synced = this.syncedVersion(sidecar);
+    try {
+      const base = fs.readFileSync(this.basePath(sidecar.contentId), "utf-8");
+      return synced && hashContent(base) === synced.hash ? base : null;
+    } catch {
+      return null;
     }
   }
 
-  // ─── Applying server content (pull + SSE) ─────────────────────────────────
-
-  private async applyServerContent(item: SyncContentItem): Promise<void> {
-    const start = Date.now();
-    const channelDir = this.channelController.resolveChannelContentRoot(
-      this.subscription.localChannelId,
-    );
-    const mdPath = path.join(channelDir, item.filename);
-    this.logger.debug(`[sync] applyServerContent: ${item.filename}`);
-    fs.mkdirSync(path.dirname(mdPath), { recursive: true });
-    const mdExists = fs.existsSync(mdPath);
-
-    let contentToWrite: string;
-    let newChain: ContentVersion[];
-
-    if (mdExists) {
-      const localContent = fs.readFileSync(mdPath, "utf-8");
-      const sidecar = this.versionStore.read(mdPath);
-
-      // If sidecar is missing or chain is empty, just accept server content
-      if (!sidecar || sidecar.chain.length === 0) {
-        contentToWrite = item.content;
-        newChain = item.versionChain;
-      } else {
-        const localTip = sidecar.chain[sidecar.chain.length - 1];
-        const serverTip = item.versionChain[item.versionChain.length - 1];
-        const localHash = VersionStore.hashFile(mdPath);
-
-        // If local tip matches server tip hash, already in sync
-        if (serverTip && localHash !== null && localHash === serverTip.hash) {
-          return;
-        }
-
-        // Find LCA
-        const ancestor = VersionStore.findLCAbyHash(sidecar.chain, item.versionChain);
-
-        // Merge
-        contentToWrite = this.mergeStrategy.merge({
-          ancestor: null,
-          ours: localTip,
-          theirs: serverTip,
-          ancestorContent: ancestor ? localContent : null,
-          oursContent: localContent,
-          theirsContent: item.content,
-        });
-
-        // Build merge chain: append a merge version
-        newChain = [
-          ...sidecar.chain,
-          {
-            id: `v${sidecar.chain.length + 1}`,
-            parentIds: [localTip.id, serverTip.id],
-            hash: "",
-            timestamp: new Date().toISOString(),
-          },
-        ];
-      }
-    } else {
-      // New file from server
-      contentToWrite = item.content;
-      newChain = item.versionChain;
+  /**
+   * Adopt the server's history for a file whose agreed content has the given
+   * hash and text (both null for an agreed deletion). `localEdit` records an
+   * unpublished local version on top.
+   */
+  private async markSynced(
+    mdPath: string,
+    sidecar: VersionSidecar | null,
+    serverChain: ContentVersion[],
+    hash: string | null,
+    content: string | null,
+    localEdit?: { hash: string; timestamp: string },
+  ): Promise<void> {
+    const chain = [...serverChain];
+    const tip = tipOf(chain);
+    if (!tip || tip.hash !== hash) {
+      chain.push({
+        id: `v${chain.length + 1}`,
+        parentIds: tip ? [tip.id] : [],
+        hash,
+        timestamp: tip?.timestamp ?? new Date().toISOString(),
+      });
+    }
+    const synced = chain[chain.length - 1];
+    if (localEdit) {
+      chain.push({ id: `v${chain.length + 1}`, parentIds: [synced.id], ...localEdit });
     }
 
-    // Write file
-    fs.writeFileSync(mdPath, contentToWrite);
-
-    // Compute hash of written content
-    const fileHash = VersionStore.hashFile(mdPath);
-
-    if (newChain.length > 0 && newChain[newChain.length - 1].hash !== fileHash) {
-      // Update the last version's hash to match what we actually wrote
-      newChain[newChain.length - 1] = {
-        ...newChain[newChain.length - 1],
-        hash: fileHash ?? "",
-      };
-    }
-
-    // Resolve contentId
     const relPath = this.relativePathHelper.toRelativePath(mdPath);
-    let contentId = this.idAllocator.findIdByFile(relPath);
-    if (!contentId) {
-      contentId = await this.idAllocator.assignIdToFile(relPath);
+    const contentId =
+      sidecar?.contentId ??
+      this.idAllocator.findIdByFile(relPath) ??
+      (await this.idAllocator.assignIdToFile(relPath));
+
+    const basePath = this.basePath(contentId);
+    if (content === null) {
+      fs.rmSync(basePath, { force: true });
+    } else {
+      fs.mkdirSync(path.dirname(basePath), { recursive: true });
+      fs.writeFileSync(basePath, content);
     }
 
-    // Write sidecar with source info
-    const sidecar: VersionSidecar = {
+    await this.versionStore.write(mdPath, {
       contentId,
-      chain: newChain,
+      chain,
       source: {
         serverUrl: this.subscription.serverUrl,
         serverChannelId: this.subscription.serverChannelId,
       },
-      lastPublishedVersionId:
-        newChain.length > 0 ? newChain[newChain.length - 1].id : undefined,
-    };
-    await this.versionStore.write(mdPath, sidecar);
-    const elapsed = Date.now() - start;
-    this.logger.debug(`[sync] applyServerContent: ${item.filename} done in ${elapsed}ms`);
-  }
-
-  // ─── Publish loop ─────────────────────────────────────────────────────────
-
-  private async publishIfNeeded(): Promise<void> {
-    if (this.stopRequested) return;
-
-    const scanStart = Date.now();
-    await this.changeDetector.scanAll().catch((err: unknown) => {
-      const message = err instanceof Error ? err.message : String(err);
-      this.logger.error(`[sync] scanAll failed: ${message}`);
+      lastPublishedVersionId: synced.id,
     });
-    const scanMs = Date.now() - scanStart;
-
-    const channelDir = this.channelController.resolveChannelContentRoot(
-      this.subscription.localChannelId,
-    );
-
-    if (!fs.existsSync(channelDir)) {
-      this.logger.debug(`[sync] tick: scanAll=${scanMs}ms, publish=skipped (no dir)`);
-      return;
-    }
-
-    const pubStart = Date.now();
-    await this.publishFilesInDir(channelDir);
-    const pubMs = Date.now() - pubStart;
-    this.logger.debug(`[sync] tick: scanAll=${scanMs}ms, publish=${pubMs}ms`);
   }
 
-  private async publishFilesInDir(dir: string): Promise<void> {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
+  // ─── Publishing local changes ─────────────────────────────────────────────
 
-    const channelDir = this.channelController.resolveChannelContentRoot(
-      this.subscription.localChannelId,
-    );
-
-    for (const entry of entries) {
-      if (this.stopRequested) return;
-
-      const absPath = path.join(dir, entry.name);
-
-      if (entry.isDirectory()) {
-        await this.publishFilesInDir(absPath);
-        continue;
-      }
-
-      if (entry.name.endsWith(".res-version.json")) {
-        if (this.subscription.syncDeletions) {
-          await this.maybePublishDeletion(absPath, channelDir);
+  private publishIfNeeded(): Promise<void> {
+    if (this.stopRequested) return Promise.resolve();
+    this.queuedPublish ??= this.queue.run(async () => {
+      this.queuedPublish = undefined;
+      try {
+        await this.changeDetector.scanAll();
+        for (const mdPath of this.listTrackedFiles()) {
+          if (this.stopRequested) return;
+          for (let i = 0; i < MAX_PUBLISH_ATTEMPTS && (await this.publishFile(mdPath)); i++);
         }
-        continue;
+      } catch (err) {
+        if (this.stopRequested) return;
+        // Usually the server is unreachable; the next cycle retries everything.
+        const message = err instanceof Error ? err.message : String(err);
+        this.logger.error(`[sync] publish error: ${message}`);
+        this.emitStatus({ state: "error", message, context: "publish" });
       }
-
-      if (!entry.name.endsWith(".md")) continue;
-
-      const sidecar = this.versionStore.read(absPath);
-      if (!sidecar) continue;
-      if (sidecar.chain.length === 0) continue;
-
-      const tip = sidecar.chain[sidecar.chain.length - 1];
-      if (tip.id === sidecar.lastPublishedVersionId) continue;
-
-      const unpublisedEdit = this.findUnpublisedLinearEdit(
-        sidecar.chain,
-        sidecar.lastPublishedVersionId,
-      );
-      if (!unpublisedEdit) continue;
-
-      // Use relative path from channel root so subdirectory structure is preserved
-      const relativePath = path.relative(channelDir, absPath);
-
-      const content = fs.readFileSync(absPath, "utf-8");
-      await this.publishContent(relativePath, content, sidecar);
-    }
+    });
+    return this.queuedPublish;
   }
 
-  /**
-   * If a sidecar is a tombstone (file deleted locally) and we haven't yet
-   * published the deletion, send a delete to the server.
-   */
-  private async maybePublishDeletion(sidecarPath: string, channelDir: string): Promise<void> {
-    const mdPath = sidecarPath.replace(/\.res-version\.json$/, "");
-    if (fs.existsSync(mdPath)) return; // file still present; not a deletion
-    const sidecar = this.versionStore.read(mdPath);
-    if (!sidecar) return;
-    const tip = sidecar.chain[sidecar.chain.length - 1];
-    if (!tip || tip.hash !== null) return; // not a tombstone
-    if (sidecar.lastPublishedVersionId === tip.id) return; // already published as deleted
-    await this.publishDelete(path.relative(channelDir, mdPath), sidecar, mdPath);
-  }
-
-  private async publishDelete(
-    filename: string,
-    sidecar: VersionSidecar,
-    mdPath: string,
-  ): Promise<void> {
-    const baseUrl = this.subscription.serverUrl.replace(/\/+$/, "");
-    const url = `${baseUrl}/api/v1/channels/${this.subscription.serverChannelId}/publish`;
-    const publishReq: PublishRequest = {
-      filename,
-      content: "",
-      localVersionChain: sidecar.chain,
-      deleted: true,
-    };
-    this.logger.debug(`[sync] publishing deletion ${filename}`);
-    try {
-      const headers = { "Content-Type": "application/json", ...this.authHeaders() };
-      const response = await this.fetchWithAuth(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(publishReq),
-      });
-      if (!response.ok) {
-        this.logger.error(`[sync] publish delete failed: ${response.status} for ${filename}`);
-        return;
-      }
-      sidecar.lastPublishedVersionId = sidecar.chain[sidecar.chain.length - 1].id;
-      await this.versionStore.write(mdPath, sidecar);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.logger.error(`[sync] publish delete error: ${message}`);
-    }
-  }
-
-  private async deleteLocalFile(filename: string): Promise<void> {
-    const channelDir = this.channelController.resolveChannelContentRoot(
-      this.subscription.localChannelId,
-    );
-    const mdPath = path.join(channelDir, filename);
-    for (const p of [mdPath, `${mdPath}.res-version.json`]) {
-      if (fs.existsSync(p)) {
-        try {
-          fs.rmSync(p);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          this.logger.error(`[sync] failed to delete ${p}: ${message}`);
-        }
-      }
-    }
-  }
-
-  /**
-   * After an initial pull, remove local files that are not on the server.
-   * Only touches files that were previously synced (have a published version),
-   * so brand-new local-only files are never deleted.
-   */
-  private async reconcileDeletions(serverFilenames: Set<string>): Promise<void> {
-    const channelDir = this.channelController.resolveChannelContentRoot(
-      this.subscription.localChannelId,
-    );
-    if (!fs.existsSync(channelDir)) return;
-
+  /** Paths of all .md files with a sidecar, including files that have been deleted. */
+  private listTrackedFiles(): string[] {
+    const results: string[] = [];
     const walk = (dir: string): void => {
       let entries: fs.Dirent[];
       try {
@@ -535,105 +555,106 @@ export class SyncClient {
       } catch {
         return;
       }
-      for (const e of entries) {
-        const abs = path.join(dir, e.name);
-        const rel = path.relative(channelDir, abs);
-        if (e.isDirectory()) {
-          walk(abs);
-          continue;
-        }
-        if (!e.name.endsWith(".md") || e.name.endsWith(".res-version.json")) continue;
-        const sidecar = this.versionStore.read(abs);
-        if (sidecar && sidecar.lastPublishedVersionId && !serverFilenames.has(rel)) {
-          this.logger.info(`[sync] deleting local file absent from server: ${rel}`);
-          this.deleteLocalFile(rel);
+      for (const entry of entries) {
+        const absPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(absPath);
+        else if (entry.name.endsWith(".md.res-version.json") && !entry.name.startsWith(".")) {
+          results.push(absPath.replace(/\.res-version\.json$/, ""));
         }
       }
     };
-    walk(channelDir);
+    walk(this.contentRoot());
+    return results;
   }
 
-  private findUnpublisedLinearEdit(
-    chain: ContentVersion[],
-    lastPublishedVersionId: string | undefined,
-  ): ContentVersion | null {
-    if (!lastPublishedVersionId) {
-      // Nothing ever published: return the newest version that is either
-      // a root version (parentIds.length === 0) or a linear edit (length === 1).
-      for (let i = chain.length - 1; i >= 0; i--) {
-        if (chain[i].parentIds.length <= 1) return chain[i];
+  /**
+   * Publish one file if it has unsynced changes. Returns true when the server
+   * had a newer copy that was merged in, so the result still needs publishing.
+   */
+  private async publishFile(mdPath: string): Promise<boolean> {
+    const sidecar = this.versionStore.read(mdPath);
+    const tip = tipOf(sidecar?.chain);
+    if (!sidecar || !tip) return false;
+    const synced = this.syncedVersion(sidecar);
+    if (synced?.id === tip.id) return false;
+
+    const deleted = tip.hash === null;
+    if (deleted && (!this.subscription.syncDeletions || !synced)) return false;
+
+    let content = "";
+    if (!deleted) {
+      try {
+        content = fs.readFileSync(mdPath, "utf-8");
+      } catch {
+        return false; // removed since the scan; the next cycle handles it
       }
-      return null;
+      if (VersionStore.hashFile(mdPath) !== tip.hash) return false; // still being edited
     }
 
-    for (let i = chain.length - 1; i >= 0; i--) {
-      if (chain[i].id === lastPublishedVersionId) break;
-      if (chain[i].parentIds.length <= 1) return chain[i];
-    }
-    return null;
-  }
-
-  private async publishContent(
-    filename: string,
-    content: string,
-    sidecar: VersionSidecar,
-  ): Promise<void> {
-    const baseUrl = this.subscription.serverUrl.replace(/\/+$/, "");
-    const url = `${baseUrl}/api/v1/channels/${this.subscription.serverChannelId}/publish`;
-
+    const filename = path.relative(this.contentRoot(), mdPath);
     const publishReq: PublishRequest = {
       filename,
       content,
       localVersionChain: sidecar.chain,
+      baseHash: synced?.hash ?? null,
+      deleted: deleted || undefined,
     };
-
-    this.logger.debug(`[sync] publishing ${filename}`);
-    try {
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      Object.assign(headers, this.authHeaders());
-      const response = await this.fetchWithAuth(url, {
+    const result = await this.withAbort(REQUEST_TIMEOUT_MS, async (signal) => {
+      const response = await fetch(this.channelUrl("publish"), {
         method: "POST",
-        headers,
+        headers: { "Content-Type": "application/json", ...this.authHeaders() },
         body: JSON.stringify(publishReq),
+        signal,
       });
-
       if (!response.ok) {
         this.logger.error(`[sync] publish failed: ${response.status} for ${filename}`);
-        return;
-      }
-
-      const result = (await response.json()) as PublishResponse;
-
-      // Update last published version
-      sidecar.lastPublishedVersionId = sidecar.chain[sidecar.chain.length - 1].id;
-
-      if (result.merged) {
-        // Server merged our changes — apply the result
-        await this.applyServerContent({
-          filename: result.filename,
-          content: result.content,
-          versionChain: result.serverVersionChain,
+        this.emitStatus({
+          state: "error",
+          message: `${filename}: ${response.status}`,
+          context: "publish",
         });
-      } else {
-        // No merge needed — just update the sidecar
-        await this.versionStore.write(
-          path.join(
-            this.channelController.resolveChannelContentRoot(this.subscription.localChannelId),
-            filename,
-          ),
-          sidecar,
-        );
+        return undefined;
       }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.logger.debug(`[sync] publish error for ${filename}: ${message}`);
+      return (await response.json()) as PublishResponse;
+    });
+    if (!result) return false;
+
+    if (deleted && result.serverVersionChain.length === 0) {
+      await this.markSynced(mdPath, sidecar, sidecar.chain, null, null);
+      this.logger.info(`[sync] published deletion of ${filename}`);
+    } else if (!deleted && result.content === content) {
+      await this.markSynced(mdPath, sidecar, result.serverVersionChain, tip.hash, content);
+      this.logger.info(`[sync] published ${filename}`);
+    } else {
+      await this.applyServerContent({
+        filename,
+        content: result.content,
+        versionChain: result.serverVersionChain,
+      });
+      return true;
     }
+    return false;
   }
 
   // ─── Utility ──────────────────────────────────────────────────────────────
 
+  private emitStatus(status: SyncClientStatus): void {
+    this.subscription.onStatusChange?.(status);
+  }
+
+  /** Wait, or return early when stop() is called. */
   private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+    return new Promise((resolve) => {
+      const signal = this.stopController.signal;
+      if (signal.aborted) return resolve();
+      const done = (): void => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      signal.addEventListener("abort", done);
+    });
   }
 }
 
@@ -691,7 +712,8 @@ export function getSyncDaemonStatus(reservoirDir: string): { running: boolean; p
 export async function startSyncDaemon(reservoirDir: string): Promise<void> {
   const absDir = path.resolve(reservoirDir);
   const existing = getSyncDaemonStatus(absDir);
-  if (existing.running && existing.pid) {
+  // A leftover PID file can name our own PID, notably after a container restart.
+  if (existing.running && existing.pid && existing.pid !== process.pid) {
     throw new Error(`Sync daemon already running (pid ${existing.pid})`);
   }
 
@@ -710,6 +732,8 @@ export async function startSyncDaemon(reservoirDir: string): Promise<void> {
         serverUrl: sub.serverUrl,
         serverChannelId: sub.serverChannelId,
         localChannelId: sub.localChannelId,
+        secret: sub.secret,
+        syncDeletions: sub.syncDeletions,
       });
       clients.push(client);
       await client.start();

@@ -72,7 +72,8 @@ res channel add <name> --type <type> \
   [--rate-limit <seconds>] \
   [--refresh-interval <seconds>] \
   [--id-field <field>] \
-  [--duplicate-strategy <overwrite|keep-both>]
+  [--duplicate-strategy <overwrite|keep-both>] \
+  [--content-root <path>]
 ```
 
 Options:
@@ -91,6 +92,8 @@ Options:
 - `--duplicate-strategy <overwrite|keep-both>`: controls how duplicates are handled
   - `overwrite`: replace the existing content item for the same dedupe key
   - `keep-both`: preserve multiple files; duplicate filenames get `-1`, `-2`, etc. suffixes
+
+- `--content-root <path>`: content directory relative to the reservoir (default: the channel ID). Use `.` for the reservoir directory itself
 
 ### `channel edit`
 
@@ -173,6 +176,41 @@ res stop
 ```
 
 Stops the running background fetcher process for the reservoir.
+
+## Sync
+
+Two-way sync of a local channel with a channel on a `res serve` server.
+
+### `sync subscribe`
+
+```bash
+res sync subscribe --server-url <url> --server-channel <id> --local-channel <id> \
+  [--secret <token>] [--sync-deletions]
+```
+
+- Saved to `.res/sync.json`. The secret is stored there in plaintext, so keep that file out of version control
+- `--sync-deletions`: propagate deletions in both directions. Without it, deleted files come back from the other side
+
+### `sync start` / `sync stop` / `sync status`
+
+`res sync start` runs in the foreground until it is stopped, which is what launchd, systemd and Docker expect.
+
+### `sync install` / `sync uninstall`
+
+```bash
+res sync install [--print]
+```
+
+Starts sync now and at every login, and restarts it if it crashes. Uses a launchd agent on macOS and a systemd user service on Linux. On Linux, run `loginctl enable-linger` once to start at boot without logging in. `--print` shows the service definition without installing it.
+
+### Conflicts
+
+- Only one side changed: that side's copy is used, including edits made while sync was stopped or offline
+- Both sides changed the same file: edits are merged line by line against the last synced text, kept in `.res/sync-base/`. Where both changed the same or adjacent lines, including two additions at the same spot, the last writer wins by edit time and the other version of those lines is discarded
+- No last synced text to compare with, such as two different files with the same name on first sync: the newer file is kept whole
+- One side edited a file the other deleted: the edit is kept
+
+Edit times come from each machine's clock, so keep clocks in sync. The server must also run this version for conflicts to be resolved this way; older servers let a client that has not seen the latest version overwrite it.
 
 ## Retention commands
 

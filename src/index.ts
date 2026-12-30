@@ -53,7 +53,7 @@ export type { MergeParams, MergeStrategy, Diff3Region } from "./merge-strategy";
 export { SyncServer } from "./sync-server";
 export type { SyncServerConfig } from "./sync-server";
 export { SyncClient, startSyncDaemon, stopSyncDaemon, getSyncDaemonStatus } from "./sync-client";
-export type { SyncClientSubscription, SyncDaemonStatus } from "./sync-client";
+export type { SyncClientStatus, SyncClientSubscription, SyncDaemonStatus } from "./sync-client";
 export { readSyncConfig, writeSyncConfig, addSubscription, removeSubscription } from "./sync-config";
 export type { SyncConfig, SyncSubscription } from "./sync-config";
 export type {

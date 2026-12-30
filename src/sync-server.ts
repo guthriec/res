@@ -4,10 +4,10 @@ import * as path from "path";
 import * as url from "url";
 import { ChannelControllerImpl } from "./channel-controller";
 import { ContentIdAllocator } from "./content-id-allocator";
-import { VersionStore, type VersionSidecar, type ContentVersion } from "./version-store";
-import { UnsafeAutoMerge, type MergeStrategy } from "./merge-strategy";
+import { VersionStore, type ContentVersion } from "./version-store";
 import { createDirectoryWatcher } from "./file-watcher";
 import { Logger } from "./logger";
+import { SerialQueue, hashContent, isNewer, resolveSyncPath, tipOf } from "./sync-common";
 import type {
   PublishRequest,
   PublishResponse,
@@ -25,47 +25,13 @@ export interface SyncServerConfig {
   secret?: string;
 }
 
-/**
- * Find the latest linear edit (parentIds.length === 1) in a version chain
- * that post-dates a given version ID. Returns null if none found.
- */
-function findLatestUnpublishedEdit(
-  chain: ContentVersion[],
-  lastPublishedVersionId: string | undefined,
-): ContentVersion | null {
-  if (!lastPublishedVersionId) {
-    // Nothing has ever been published — the first non-merge is the candidate
-    for (let i = chain.length - 1; i >= 0; i--) {
-      if (chain[i].parentIds.length === 1) return chain[i];
-    }
-    return null;
-  }
-
-  let foundPublished = false;
-  for (let i = chain.length - 1; i >= 0; i--) {
-    if (chain[i].id === lastPublishedVersionId) {
-      foundPublished = true;
-      break;
-    }
-    if (chain[i].parentIds.length === 1) {
-      return chain[i];
-    }
-  }
-  // If the published version wasn't found in the chain (e.g. chain was rebuilt),
-  // fall back to checking the tip.
-  if (!foundPublished && chain.length > 0) {
-    const tip = chain[chain.length - 1];
-    if (tip.parentIds.length === 1) return tip;
-  }
-  return null;
-}
-
 export class SyncServer {
   private readonly reservoirDir: string;
   private readonly channelController: ChannelControllerImpl;
   private readonly idAllocator: ContentIdAllocator;
   private readonly versionStore: VersionStore;
-  private readonly mergeStrategy: MergeStrategy;
+  /** Publishes read, compare and write files, so run them one at a time. */
+  private readonly publishQueue = new SerialQueue();
   private readonly logger: Logger;
   private httpServer: http.Server | undefined;
   private readonly sseClients: Map<string, Set<http.ServerResponse>>;
@@ -77,7 +43,6 @@ export class SyncServer {
     this.channelController = new ChannelControllerImpl(this.reservoirDir);
     this.idAllocator = ContentIdAllocator.forReservoir(this.reservoirDir);
     this.versionStore = new VersionStore(this.reservoirDir);
-    this.mergeStrategy = new UnsafeAutoMerge();
     this.logger = Logger.fromEnvironment();
     this.sseClients = new Map();
   }
@@ -188,7 +153,8 @@ export class SyncServer {
       }
 
       if (publishMatch && method === "POST") {
-        await this.handlePublish(publishMatch[1], req, res);
+        const body = (await readJsonBody(req)) as PublishRequest;
+        await this.publishQueue.run(() => this.handlePublish(publishMatch[1], body, res));
         return;
       }
 
@@ -240,9 +206,8 @@ export class SyncServer {
         items.push(...this.collectMdFiles(absPath, baseDir));
       } else if (entry.name.endsWith(".md") && !entry.name.endsWith(".res-version.json")) {
         const content = fs.readFileSync(absPath, "utf-8");
-        const sidecar = this.versionStore.read(absPath);
         const filename = path.relative(baseDir, absPath);
-        items.push({ filename, content, versionChain: sidecar?.chain ?? [] });
+        items.push({ filename, content, versionChain: this.currentChain(absPath) });
       }
     }
     return items;
@@ -308,9 +273,17 @@ export class SyncServer {
     });
   }
 
+  /**
+   * Accept a client's edit or deletion.
+   *
+   * A change made on top of the server's current content is accepted. Otherwise
+   * both sides changed, and the response carries the server's copy so that the
+   * client, which has the last synced text, can merge and publish again. Older
+   * clients can't merge, so for them the last writer wins by edit time.
+   */
   private async handlePublish(
     channelId: string,
-    req: http.IncomingMessage,
+    publishReq: PublishRequest,
     res: http.ServerResponse,
   ): Promise<void> {
     if (!this.isChannelShared(channelId)) {
@@ -318,160 +291,122 @@ export class SyncServer {
       return;
     }
 
-    const body = await readJsonBody(req);
-    const publishReq = body as PublishRequest;
-
     if (!publishReq.filename || typeof publishReq.content !== "string") {
       this.writeJson(res, 400, { error: "filename and content are required" });
       return;
     }
 
-    const contentRoot = this.channelController.resolveChannelContentRoot(channelId);
-    const mdPath = path.join(contentRoot, publishReq.filename);
-    fs.mkdirSync(path.dirname(mdPath), { recursive: true });
-    const mdExists = fs.existsSync(mdPath);
-
-    // Deletion propagation: a client can publish a delete, which removes the
-    // file from the server and broadcasts a content-deleted event.
-    if (publishReq.deleted) {
-      for (const p of [mdPath, `${mdPath}.res-version.json`]) {
-        if (fs.existsSync(p)) fs.rmSync(p);
-      }
-      this.pushSseEvent(channelId, {
-        type: "content-deleted",
-        data: { channelId, filename: publishReq.filename },
-      });
-      this.writeJson(res, 200, {
-        filename: publishReq.filename,
-        merged: true,
-        content: "",
-        serverVersionChain: [],
-      });
+    const { filename, content } = publishReq;
+    const clientChain = publishReq.localVersionChain ?? [];
+    let mdPath: string;
+    try {
+      mdPath = resolveSyncPath(this.channelController.resolveChannelContentRoot(channelId), filename);
+    } catch {
+      this.writeJson(res, 400, { error: "invalid filename" });
       return;
     }
 
-    let serverContent: string;
-    let serverChain: ContentVersion[];
+    const respond = (merged: boolean, current: string, chain: ContentVersion[]): void => {
+      const response: PublishResponse = {
+        filename,
+        merged,
+        content: current,
+        serverVersionChain: chain,
+      };
+      this.writeJson(res, 200, response);
+    };
 
-    if (mdExists) {
-      const existingContent = fs.readFileSync(mdPath, "utf-8");
-      const existingHash = VersionStore.hashFile(mdPath);
-      const sidecar = this.versionStore.read(mdPath);
-      serverChain = sidecar?.chain ?? [];
-      const tipHash = serverChain.length > 0 ? serverChain[serverChain.length - 1].hash : null;
+    const currentHash = VersionStore.hashFile(mdPath);
+    const serverChain = currentHash === null ? [] : this.currentChain(mdPath);
+    // Older clients don't send baseHash; assume they saw our copy if it is in their history.
+    const basedOnCurrent =
+      publishReq.baseHash !== undefined
+        ? publishReq.baseHash === currentHash
+        : clientChain.some((v) => v.hash === currentHash);
 
-      // Check if client already has the same content we do
-      const clientTip = publishReq.localVersionChain[publishReq.localVersionChain.length - 1];
-      if (clientTip && existingHash !== null && clientTip.hash === existingHash) {
-        // Client is already up to date — no merge needed
-        const response: PublishResponse = {
-          filename: publishReq.filename,
-          merged: false,
-          content: existingContent,
-          serverVersionChain: serverChain,
-        };
-        this.writeJson(res, 200, response);
+    if (publishReq.deleted) {
+      if (currentHash !== null && !basedOnCurrent) {
+        this.logger.info(`[sync-server] keeping ${filename}: deleted by a client but edited since`);
+        respond(true, fs.readFileSync(mdPath, "utf-8"), serverChain);
         return;
       }
-
-      // Find LCA
-      const ancestor = VersionStore.findLCAbyHash(publishReq.localVersionChain, serverChain);
-
-      // Perform merge
-      const mergedContent = this.mergeStrategy.merge({
-        ancestor: null, // findLCAbyHash returns ContentVersion; we pass null for simplicity
-        ours: serverChain.length > 0
-          ? serverChain[serverChain.length - 1]
-          : { id: "v0", parentIds: [], hash: null, timestamp: new Date().toISOString() },
-        theirs: publishReq.localVersionChain[publishReq.localVersionChain.length - 1],
-        ancestorContent: ancestor ? this.getContentForHash(existingContent, ancestor.hash) : existingContent,
-        oursContent: existingContent,
-        theirsContent: publishReq.content,
-      });
-
-      if (mergedContent === existingContent) {
-        // No change — loop breaker
-        const response: PublishResponse = {
-          filename: publishReq.filename,
-          merged: false,
-          content: existingContent,
-          serverVersionChain: serverChain,
-        };
-        this.writeJson(res, 200, response);
-        return;
-      }
-
-      serverContent = mergedContent;
-      fs.writeFileSync(mdPath, serverContent);
-
-      // Record merge commit in sidecar
-      const fileHash = VersionStore.hashFile(mdPath);
-      if (sidecar && fileHash) {
-        const newVersion: ContentVersion = {
-          id: `v${sidecar.chain.length + 1}`,
-          parentIds: [serverChain.length > 0 ? serverChain[serverChain.length - 1].id : "v0",
-                     publishReq.localVersionChain[publishReq.localVersionChain.length - 1].id],
-          hash: fileHash,
-          timestamp: new Date().toISOString(),
-        };
-        sidecar.chain.push(newVersion);
-        await this.versionStore.write(mdPath, sidecar);
-        serverChain = sidecar.chain;
-      }
-    } else {
-      // New file from client
-      serverContent = publishReq.content;
-      fs.writeFileSync(mdPath, serverContent);
-
-      // Resolve contentId
-      const relPath = path.relative(this.reservoirDir, mdPath);
-      let contentId = this.idAllocator.findIdByFile(relPath);
-      if (!contentId) {
-        contentId = await this.idAllocator.assignIdToFile(relPath);
-      }
-
-      // Create sidecar from client's chain, or start fresh
-      if (publishReq.localVersionChain.length > 0) {
-        const sidecar: VersionSidecar = {
-          contentId,
-          chain: publishReq.localVersionChain,
-        };
-        await this.versionStore.write(mdPath, sidecar);
-        serverChain = publishReq.localVersionChain;
-      } else {
-        const fileHash = VersionStore.hashFile(mdPath);
-        const sidecar: VersionSidecar = {
-          contentId,
-          chain: [{
-            id: "v1",
-            parentIds: [],
-            hash: fileHash ?? "",
-            timestamp: new Date().toISOString(),
-          }],
-        };
-        await this.versionStore.write(mdPath, sidecar);
-        serverChain = sidecar.chain;
-      }
+      fs.rmSync(mdPath, { force: true });
+      fs.rmSync(VersionStore.sidecarPath(mdPath), { force: true });
+      this.pushSseEvent(channelId, { type: "content-deleted", data: { channelId, filename } });
+      respond(true, "", []);
+      return;
     }
 
-    // Push SSE event
+    const hash = hashContent(content);
+    if (hash === currentHash) {
+      respond(false, content, serverChain);
+      return;
+    }
+
+    const clientTip = tipOf(clientChain);
+    const clientMerges = publishReq.baseHash !== undefined;
+    if (
+      currentHash !== null &&
+      !basedOnCurrent &&
+      (clientMerges || !isNewer(clientTip, tipOf(serverChain)))
+    ) {
+      this.logger.info(`[sync-server] conflict on ${filename}: returning the server's copy`);
+      respond(true, fs.readFileSync(mdPath, "utf-8"), serverChain);
+      return;
+    }
+
+    fs.mkdirSync(path.dirname(mdPath), { recursive: true });
+    fs.writeFileSync(mdPath, content);
+
+    let chain: ContentVersion[];
+    if (currentHash === null && clientTip?.hash === hash) {
+      chain = clientChain;
+    } else {
+      // Keep the edit time (not the time it reached us) for later comparisons.
+      const editedAt = Math.min((clientTip && Date.parse(clientTip.timestamp)) || Date.now(), Date.now());
+      const serverTip = tipOf(serverChain);
+      chain = [
+        ...serverChain,
+        {
+          id: `v${serverChain.length + 1}`,
+          parentIds: serverTip ? [serverTip.id] : [],
+          hash,
+          timestamp: new Date(editedAt).toISOString(),
+        },
+      ];
+    }
+    const relPath = path.relative(this.reservoirDir, mdPath);
+    const contentId =
+      this.versionStore.read(mdPath)?.contentId ??
+      this.idAllocator.findIdByFile(relPath) ??
+      (await this.idAllocator.assignIdToFile(relPath));
+    await this.versionStore.write(mdPath, { contentId, chain });
+
     this.pushSseEvent(channelId, {
       type: "content-updated",
-      data: {
-        channelId,
-        filename: publishReq.filename,
-        content: serverContent,
-        versionChain: serverChain,
-      },
+      data: { channelId, filename, content, versionChain: chain },
     });
+    respond(true, content, chain);
+  }
 
-    const response: PublishResponse = {
-      filename: publishReq.filename,
-      merged: true,
-      content: serverContent,
-      serverVersionChain: serverChain,
-    };
-    this.writeJson(res, 200, response);
+  /**
+   * A file's version chain, ending with a version for what is on disk now even
+   * if the file was edited directly on the server.
+   */
+  private currentChain(mdPath: string): ContentVersion[] {
+    const chain = this.versionStore.read(mdPath)?.chain ?? [];
+    const tip = tipOf(chain);
+    const hash = VersionStore.hashFile(mdPath);
+    if (hash === null || tip?.hash === hash) return chain;
+    return [
+      ...chain,
+      {
+        id: `v${chain.length + 1}`,
+        parentIds: tip ? [tip.id] : [],
+        hash,
+        timestamp: new Date(Math.min(fs.statSync(mdPath).mtimeMs, Date.now())).toISOString(),
+      },
+    ];
   }
 
   // ─── SSE helpers ──────────────────────────────────────────────────────────
@@ -517,13 +452,6 @@ export class SyncServer {
   }
 
 
-  private getContentForHash(currentContent: string, hash: string | null): string {
-    if (hash === null) return "";
-    // For now, return the current content — in practice, we'd need to look
-    // up historical content by hash from the version store.
-    return currentContent;
-  }
-
   private writeJson(res: http.ServerResponse, status: number, data: unknown): void {
     res.writeHead(status, { "Content-Type": "application/json" });
     res.end(JSON.stringify(data));
@@ -561,7 +489,7 @@ export class SyncServer {
         const content = fs.readFileSync(absPath, "utf-8");
         this.pushSseEvent(channelId, {
           type: "content-updated",
-          data: { channelId, filename: relPath, content, versionChain: sidecar.chain },
+          data: { channelId, filename: relPath, content, versionChain: this.currentChain(absPath) },
         });
       }
     }
