@@ -344,6 +344,106 @@ describe("deletions", () => {
   });
 });
 
+describe("moved and deleted folders", () => {
+  const move = (side: Side, from: string, to: string): void => {
+    fs.mkdirSync(path.dirname(path.join(side.dir, to)), { recursive: true });
+    fs.renameSync(path.join(side.dir, from), path.join(side.dir, to));
+  };
+
+  async function connectBoth(): Promise<[SyncClient, SyncClient]> {
+    box.write("Kitchen/Recipes/a.md", BASE, 3600);
+    box.write("other.md", BASE, 3600);
+    const both: [SyncClient, SyncClient] = [await connect(box), await connect(mac)];
+    expect(mac.read("Kitchen/Recipes/a.md")).toBe(BASE);
+    return both;
+  }
+
+  async function expectMoved(content = BASE): Promise<void> {
+    await vi.waitFor(() => {
+      for (const side of [box, hub, mac]) {
+        expect(side.read("Recipes/a.md")).toBe(content);
+        expect(side.read("Kitchen/Recipes/a.md")).toBeNull();
+      }
+    });
+  }
+
+  it("moves a folder on every side while connected, and it stays moved", async () => {
+    const [boxClient, macClient] = await connectBoth();
+    move(box, "Kitchen/Recipes", "Recipes");
+    await boxClient.triggerPublish();
+    await expectMoved();
+    await Promise.all([boxClient.stop(), macClient.stop()]);
+    await connect(box);
+    await connect(mac);
+    await expectMoved();
+  });
+
+  it("moves a folder that was moved and edited while disconnected", async () => {
+    const [boxClient] = await connectBoth();
+    await boxClient.stop();
+    move(box, "Kitchen/Recipes", "Recipes");
+    box.write("Recipes/a.md", `${BASE}more\n`);
+    await connect(box);
+    await expectMoved(`${BASE}more\n`);
+  });
+
+  it("keeps an edit someone else made to a file in a moved folder", async () => {
+    const [boxClient, macClient] = await connectBoth();
+    await boxClient.stop();
+    mac.write("Kitchen/Recipes/a.md", `${BASE}mac\n`);
+    await macClient.triggerPublish();
+    move(box, "Kitchen/Recipes", "Recipes");
+    await connect(box);
+    expect(box.read("Recipes/a.md")).toBe(BASE);
+    expect(box.read("Kitchen/Recipes/a.md")).toBe(`${BASE}mac\n`);
+    expect(hub.read("Kitchen/Recipes/a.md")).toBe(`${BASE}mac\n`);
+  });
+
+  it("publishes a copied folder without removing the original", async () => {
+    const [boxClient] = await connectBoth();
+    fs.cpSync(path.join(box.dir, "Kitchen/Recipes"), path.join(box.dir, "Copy"), { recursive: true });
+    await boxClient.triggerPublish();
+    await vi.waitFor(() => expect(mac.read("Copy/a.md")).toBe(BASE));
+    for (const side of [box, hub, mac]) expect(side.read("Kitchen/Recipes/a.md")).toBe(BASE);
+  });
+
+  it("never loses the moved files when deletion sync is off", async () => {
+    box.write("Kitchen/Recipes/a.md", BASE, 3600);
+    const first = await connect(box, { syncDeletions: false });
+    await first.stop();
+    move(box, "Kitchen/Recipes", "Recipes");
+    await connect(box, { syncDeletions: false });
+    for (const side of [box, hub]) expect(side.read("Recipes/a.md")).toBe(BASE);
+    expect(hub.read("Kitchen/Recipes/a.md")).toBe(BASE);
+  });
+
+  it("deletes a folder on every side", async () => {
+    const [boxClient, macClient] = await connectBoth();
+    fs.rmSync(path.join(box.dir, "Kitchen"), { recursive: true });
+    await boxClient.triggerPublish();
+    await vi.waitFor(() => expect(mac.read("Kitchen/Recipes/a.md")).toBeNull());
+    expect(hub.read("Kitchen/Recipes/a.md")).toBeNull();
+    expect(mac.read("other.md")).toBe(BASE);
+
+    // The same path can be used again afterwards, by either side.
+    mac.write("Kitchen/Recipes/a.md", "new\n");
+    await macClient.triggerPublish();
+    await vi.waitFor(() => expect(box.read("Kitchen/Recipes/a.md")).toBe("new\n"));
+    await boxClient.triggerPublish();
+    expect(hub.read("Kitchen/Recipes/a.md")).toBe("new\n");
+  });
+
+  it("does not empty the server when every file disappears at once", async () => {
+    const [boxClient] = await connectBoth();
+    fs.rmSync(path.join(box.dir, "Kitchen"), { recursive: true });
+    fs.rmSync(path.join(box.dir, "other.md"));
+    fs.rmSync(path.join(box.dir, "other.md.res-version.json"));
+    await boxClient.triggerPublish();
+    expect(hub.read("Kitchen/Recipes/a.md")).toBe(BASE);
+    expect(hub.read("other.md")).toBe(BASE);
+  });
+});
+
 describe("server input", () => {
   it.each(["../outside.md", "/tmp/outside.md", ".res/sync.json"])("rejects filename %s", async (filename) => {
     const response = await fetch(`http://127.0.0.1:${port}/api/v1/channels/wiki/publish`, {

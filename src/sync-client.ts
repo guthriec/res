@@ -72,6 +72,12 @@ export class SyncClient {
   /** Pulls, server events and publishes all touch the same files, so run them one at a time. */
   private readonly queue = new SerialQueue();
 
+  /**
+   * Files in sync with the server when last seen, by filename. Deleting or moving a folder takes the
+   * sidecars with it, so this is the only trace of the files that were there.
+   */
+  private readonly known = new Map<string, VersionSidecar>();
+
   private stopController = new AbortController();
   private publishTimer: ReturnType<typeof setInterval> | undefined;
   private queuedPublish: Promise<void> | undefined;
@@ -258,6 +264,7 @@ export class SyncClient {
     try {
       if (event === "content-updated") {
         const update = JSON.parse(data) as ContentUpdatedEvent;
+        if (this.isGone(update.filename)) await this.reconcileRemovedPaths();
         await this.applyServerContent(update);
       } else if (event === "content-deleted") {
         const { filename } = JSON.parse(data) as ContentDeletedEvent;
@@ -280,6 +287,8 @@ export class SyncClient {
   private async pull(): Promise<void> {
     await this.queue.run(async () => {
       const start = Date.now();
+      // Before looking at the server, which still has moved files under their old names.
+      await this.reconcileRemovedPaths();
       const { items } = await this.withAbort(REQUEST_TIMEOUT_MS, async (signal) => {
         const response = await fetch(this.channelUrl("content"), {
           headers: this.authHeaders(),
@@ -300,6 +309,7 @@ export class SyncClient {
         }
       }
       await this.applyMissingFiles(new Set(items.map((item) => item.filename)));
+      this.rememberSyncedFiles();
       this.logger.info(`[sync] pulled ${items.length} items in ${Date.now() - start}ms`);
     });
   }
@@ -340,6 +350,7 @@ export class SyncClient {
     fs.rmSync(mdPath, { force: true });
     fs.rmSync(VersionStore.sidecarPath(mdPath), { force: true });
     fs.rmSync(this.basePath(sidecar.contentId), { force: true });
+    this.known.delete(filename);
     this.logger.info(`[sync] deleted ${filename}`);
   }
 
@@ -529,11 +540,13 @@ export class SyncClient {
     this.queuedPublish ??= this.queue.run(async () => {
       this.queuedPublish = undefined;
       try {
+        await this.reconcileRemovedPaths();
         await this.changeDetector.scanAll();
         for (const mdPath of this.listTrackedFiles()) {
           if (this.stopRequested) return;
           for (let i = 0; i < MAX_PUBLISH_ATTEMPTS && (await this.publishFile(mdPath)); i++);
         }
+        this.rememberSyncedFiles();
       } catch (err) {
         if (this.stopRequested) return;
         // Usually the server is unreachable; the next cycle retries everything.
@@ -543,6 +556,80 @@ export class SyncClient {
       }
     });
     return this.queuedPublish;
+  }
+
+  // ─── Moved and deleted folders ────────────────────────────────────────────
+
+  private rememberSyncedFiles(): void {
+    this.known.clear();
+    for (const mdPath of this.listTrackedFiles()) {
+      const sidecar = this.versionStore.read(mdPath);
+      if (!sidecar || !fs.existsSync(mdPath) || !this.syncedVersion(sidecar)) continue;
+      this.known.set(path.relative(this.contentRoot(), mdPath), sidecar);
+    }
+  }
+
+  /** Whether a file we had in sync has disappeared together with its sidecar. */
+  private isGone(filename: string): boolean {
+    if (!this.known.has(filename)) return false;
+    const mdPath = path.join(this.contentRoot(), filename);
+    return !fs.existsSync(mdPath) && !fs.existsSync(VersionStore.sidecarPath(mdPath));
+  }
+
+  /**
+   * Handle files that were moved or deleted together with their sidecars, which is what happens to
+   * everything inside a folder.
+   *
+   * A sidecar that arrived with a moved file says it is in sync, but the server has never heard of
+   * the new name. Left alone, the file would never be published and would look deleted by the server.
+   * So publish the deletion of the old name, then start a new history for the new one. If the server
+   * can't be reached this throws and leaves the sidecar as it was, to try again later.
+   */
+  private async reconcileRemovedPaths(): Promise<void> {
+    const root = this.contentRoot();
+    const mappings = this.idAllocator.loadMappings();
+    for (const mdPath of this.listTrackedFiles()) {
+      const sidecar = this.versionStore.read(mdPath);
+      const originalPath = sidecar && mappings[sidecar.contentId];
+      if (!sidecar || !originalPath || !fs.existsSync(mdPath)) continue;
+      if (originalPath.normalize() === this.relativePathHelper.toRelativePath(mdPath).normalize()) continue;
+
+      const original = path.join(this.reservoirDir, originalPath);
+      const filename = path.relative(root, original);
+      const inChannel = !filename.startsWith("..") && !path.isAbsolute(filename);
+      // If the original is still there, this is a copy.
+      if (inChannel && !fs.existsSync(original)) await this.publishRemoval(filename, sidecar);
+      fs.rmSync(VersionStore.sidecarPath(mdPath), { force: true });
+      await this.changeDetector.scanFile(mdPath);
+    }
+
+    const gone = [...this.known].filter(([filename]) => this.isGone(filename));
+    if (gone.length > 0 && gone.length === this.known.size) {
+      this.logger.error(`[sync] all ${gone.length} synced files disappeared; not deleting them on the server`);
+      return;
+    }
+    for (const [filename, sidecar] of gone) await this.publishRemoval(filename, sidecar);
+  }
+
+  /** Delete a file on the server, unless it has been edited there since. */
+  private async publishRemoval(filename: string, sidecar: VersionSidecar): Promise<void> {
+    const synced = this.syncedVersion(sidecar);
+    if (this.subscription.syncDeletions && synced) {
+      const result = await this.sendPublish({
+        filename,
+        content: "",
+        localVersionChain: sidecar.chain,
+        baseHash: synced.hash,
+        deleted: true,
+      });
+      if (!result) throw new Error(`could not delete ${filename} on the server`);
+      this.logger.info(
+        result.serverVersionChain.length === 0
+          ? `[sync] published deletion of ${filename}`
+          : `[sync] keeping ${filename}: deleted here but edited on the server`,
+      );
+    }
+    this.known.delete(filename);
   }
 
   /** Paths of all .md files with a sidecar, including files that have been deleted. */
@@ -599,24 +686,7 @@ export class SyncClient {
       baseHash: synced?.hash ?? null,
       deleted: deleted || undefined,
     };
-    const result = await this.withAbort(REQUEST_TIMEOUT_MS, async (signal) => {
-      const response = await fetch(this.channelUrl("publish"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...this.authHeaders() },
-        body: JSON.stringify(publishReq),
-        signal,
-      });
-      if (!response.ok) {
-        this.logger.error(`[sync] publish failed: ${response.status} for ${filename}`);
-        this.emitStatus({
-          state: "error",
-          message: `${filename}: ${response.status}`,
-          context: "publish",
-        });
-        return undefined;
-      }
-      return (await response.json()) as PublishResponse;
-    });
+    const result = await this.sendPublish(publishReq);
     if (!result) return false;
 
     if (deleted && result.serverVersionChain.length === 0) {
@@ -634,6 +704,29 @@ export class SyncClient {
       return true;
     }
     return false;
+  }
+
+  /** Returns undefined, and reports the error, if the server refuses the request. */
+  private async sendPublish(publishReq: PublishRequest): Promise<PublishResponse | undefined> {
+    return this.withAbort(REQUEST_TIMEOUT_MS, async (signal) => {
+      const response = await fetch(this.channelUrl("publish"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...this.authHeaders() },
+        body: JSON.stringify(publishReq),
+        signal,
+      });
+      if (!response.ok) {
+        const { filename } = publishReq;
+        this.logger.error(`[sync] publish failed: ${response.status} for ${filename}`);
+        this.emitStatus({
+          state: "error",
+          message: `${filename}: ${response.status}`,
+          context: "publish",
+        });
+        return undefined;
+      }
+      return (await response.json()) as PublishResponse;
+    });
   }
 
   // ─── Utility ──────────────────────────────────────────────────────────────
