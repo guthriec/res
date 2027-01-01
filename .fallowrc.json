@@ -1,0 +1,10 @@
+{
+  "ignorePatterns": [
+    "coverage/**",
+    "dist/**",
+    "examples/**",
+    "tests/**",
+    "**/*.test.*",
+    "scripts/crap/**"
+  ]
+}
