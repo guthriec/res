@@ -26,6 +26,11 @@
     "test": "vitest run",
     "lint": "npx tsc --noEmit",
     "type-check:tests": "npx tsc --project tsconfig.tests.json --noEmit",
+    "test:crap": "node --test scripts/crap/test/*.test.mjs",
+    "crap": "npm run crap:coverage && npm run crap:check",
+    "crap:coverage": "vitest run --coverage.enabled --coverage.provider=v8 --coverage.reporter=json --coverage.reportsDirectory=coverage --coverage.all=true --coverage.include='src/**/*.ts'",
+    "crap:check": "node scripts/crap/check.mjs",
+    "crap:update": "node scripts/crap/check.mjs --update-baseline",
     "prepublishOnly": "npm run build"
   },
   "engines": {
@@ -51,6 +56,8 @@
     "@types/jsdom": "^28.0.0",
     "@types/node": "^22.13.5",
     "@types/turndown": "^5.0.5",
+    "@vitest/coverage-v8": "2.1.9",
+    "fallow": "3.53.0",
     "typescript": "^5.9.3",
     "vitest": "^2.1.9"
   }

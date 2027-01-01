@@ -1,0 +1,156 @@
+{
+  "kind": "health",
+  "finding_counts": {
+    "src/channel-controller.ts": {
+      "crap_high": {
+        "count": 2
+      },
+      "crap_moderate": {
+        "count": 1
+      }
+    },
+    "src/cli.ts": {
+      "crap_critical": {
+        "count": 2
+      },
+      "crap_high": {
+        "count": 1
+      },
+      "crap_moderate": {
+        "count": 2
+      }
+    },
+    "src/fetchers/rss.ts": {
+      "crap_critical": {
+        "count": 1
+      }
+    },
+    "src/filesystem-synchronizer.ts": {
+      "crap_moderate": {
+        "count": 1
+      }
+    },
+    "src/merge-strategy.ts": {
+      "crap_high": {
+        "count": 1
+      }
+    },
+    "src/sync-client.ts": {
+      "crap_high": {
+        "count": 2
+      },
+      "crap_moderate": {
+        "count": 1
+      }
+    },
+    "src/sync-server.ts": {
+      "crap_moderate": {
+        "count": 1
+      }
+    },
+    "src/testing/fake-reservoir.ts": {
+      "crap_critical": {
+        "count": 1
+      },
+      "crap_high": {
+        "count": 1
+      },
+      "crap_moderate": {
+        "count": 1
+      }
+    },
+    "src/version-store.ts": {
+      "crap_high": {
+        "count": 1
+      }
+    }
+  },
+  "identity_finding_counts": {
+    "src/channel-controller.ts\u0000<arrow>": {
+      "crap_moderate": {
+        "count": 1
+      }
+    },
+    "src/channel-controller.ts\u0000getContentByUrl": {
+      "crap_high": {
+        "count": 1
+      }
+    },
+    "src/channel-controller.ts\u0000loadMetadata": {
+      "crap_high": {
+        "count": 1
+      }
+    },
+    "src/cli.ts\u0000<arrow>": {
+      "crap_critical": {
+        "count": 1
+      },
+      "crap_moderate": {
+        "count": 2
+      }
+    },
+    "src/cli.ts\u0000parseFrontmatterKeys": {
+      "crap_high": {
+        "count": 1
+      }
+    },
+    "src/cli.ts\u0000parseFrontmatterUpdates": {
+      "crap_critical": {
+        "count": 1
+      }
+    },
+    "src/fetchers/rss.ts\u0000items": {
+      "crap_critical": {
+        "count": 1
+      }
+    },
+    "src/filesystem-synchronizer.ts\u0000<arrow>": {
+      "crap_moderate": {
+        "count": 1
+      }
+    },
+    "src/merge-strategy.ts\u0000<arrow>": {
+      "crap_high": {
+        "count": 1
+      }
+    },
+    "src/sync-client.ts\u0000<arrow>": {
+      "crap_high": {
+        "count": 2
+      }
+    },
+    "src/sync-client.ts\u0000stopSyncDaemon": {
+      "crap_moderate": {
+        "count": 1
+      }
+    },
+    "src/sync-server.ts\u0000handleRequest": {
+      "crap_moderate": {
+        "count": 1
+      }
+    },
+    "src/testing/fake-reservoir.ts\u0000addChannel": {
+      "crap_moderate": {
+        "count": 1
+      }
+    },
+    "src/testing/fake-reservoir.ts\u0000listContent": {
+      "crap_high": {
+        "count": 1
+      }
+    },
+    "src/testing/fake-reservoir.ts\u0000updateRange": {
+      "crap_critical": {
+        "count": 1
+      }
+    },
+    "src/version-store.ts\u0000findLCAbyHash": {
+      "crap_high": {
+        "count": 1
+      }
+    }
+  },
+  "runtime_coverage_findings": [],
+  "target_keys": [],
+  "file_lines_categories": true
+}
